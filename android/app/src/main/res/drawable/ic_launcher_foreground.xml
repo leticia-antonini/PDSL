@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Livro aberto com seta de sincronização -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M30,36 C38,33 46,33 53,37 L53,74 C46,70 38,70 30,73 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M78,36 C70,33 62,33 55,37 L55,74 C62,70 70,70 78,73 Z" />
+    <path android:fillColor="#2E5BBA"
+        android:pathData="M60,52 a6,6 0 1,1 6,6 l0,-3 l-4,4 l4,4 l0,-3 a8,8 0 1,0 -8,-8 Z" />
+</vector>

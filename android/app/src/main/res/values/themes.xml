@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base AppCompat: exigida pelo navegador EPUB do Readium. O resto da interface é Compose. -->
+    <style name="Theme.Pdsl" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>
