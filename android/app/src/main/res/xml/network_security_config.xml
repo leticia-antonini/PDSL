@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Servidores PDSL são self-hosted e muitas vezes rodam em rede local sem TLS
+  (ex.: http://192.168.0.10:8080 com o docker compose). Por isso o tráfego HTTP
+  sem criptografia é permitido. Em produção, use HTTPS (SPEC 1.4).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
