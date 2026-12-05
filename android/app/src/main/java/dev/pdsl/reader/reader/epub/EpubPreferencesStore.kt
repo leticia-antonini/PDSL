@@ -22,7 +22,17 @@ class EpubPreferencesStore(context: Context) {
         prefs.edit().putString(KEY, json.encodeToString(EpubPreferences.serializer(), preferences)).apply()
     }
 
+    fun clear() {
+        prefs.edit().remove(KEY).apply()
+    }
+
+    /** Brilho da tela no leitor, de 0 a 1; `null` segue o brilho do sistema. */
+    var brightness: Float?
+        get() = prefs.getFloat(KEY_BRIGHTNESS, -1f).takeIf { it >= 0f }
+        set(value) = prefs.edit().putFloat(KEY_BRIGHTNESS, value ?: -1f).apply()
+
     private companion object {
         const val KEY = "epubPreferences"
+        const val KEY_BRIGHTNESS = "epubBrightness"
     }
 }

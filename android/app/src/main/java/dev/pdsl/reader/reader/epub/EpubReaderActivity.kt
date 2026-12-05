@@ -27,8 +27,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,7 +70,6 @@ import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.navigator.epub.EpubPreferences
 import org.readium.r2.navigator.input.InputListener
 import org.readium.r2.navigator.input.TapEvent
-import org.readium.r2.navigator.preferences.Theme
 import org.readium.r2.navigator.util.DirectionalNavigationAdapter
 import org.readium.r2.shared.publication.Link
 import kotlin.math.roundToInt
@@ -91,6 +88,7 @@ class EpubReaderActivity : AppCompatActivity() {
     private val preferencesStore by lazy { EpubPreferencesStore(this) }
     private val preferences = MutableStateFlow(EpubPreferences())
     private val progression = MutableStateFlow(0.0)
+    private val brightness = MutableStateFlow<Float?>(null)
 
     @OptIn(FlowPreview::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,12 +102,14 @@ class EpubReaderActivity : AppCompatActivity() {
         }
         session = prepared
         preferences.value = preferencesStore.load()
+        brightness.value = preferencesStore.brightness
         supportFragmentManager.fragmentFactory = EpubNavigatorFactory(session.readium).createFragmentFactory(
             initialLocator = session.initialLocator,
             initialPreferences = preferences.value,
         )
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyBrightness(brightness.value)
 
         val navigatorContainer = FragmentContainerView(this).apply { id = R.id.epub_navigator_container }
         val overlay = ComposeView(this).apply {
@@ -192,10 +192,29 @@ class EpubReaderActivity : AppCompatActivity() {
         container.sync.record(session.publication.id, session.file.id, session.file.sha256, pdsl)
     }
 
-    private fun updatePreferences(transform: (EpubPreferences) -> EpubPreferences) {
-        preferences.value = transform(preferences.value)
-        navigator.submitPreferences(preferences.value)
-        preferencesStore.save(preferences.value)
+    private fun setPreferences(value: EpubPreferences) {
+        preferences.value = value
+        navigator.submitPreferences(value)
+        preferencesStore.save(value)
+    }
+
+    private fun resetAppearance() {
+        preferencesStore.clear()
+        setPreferences(EpubPreferences())
+        setBrightness(null)
+    }
+
+    private fun setBrightness(value: Float?) {
+        brightness.value = value
+        preferencesStore.brightness = value
+        applyBrightness(value)
+    }
+
+    /** Brilho só desta janela; `null` volta ao brilho do sistema. */
+    private fun applyBrightness(value: Float?) {
+        window.attributes = window.attributes.apply {
+            screenBrightness = value ?: android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
     }
 
     // ---------------------------------------------------------------- Interface Compose
@@ -218,10 +237,7 @@ class EpubReaderActivity : AppCompatActivity() {
                     },
                     actions = {
                         IconButton(onClick = { showToc = true }) { Icon(Icons.Filled.FormatListBulleted, "Sumário") }
-                        Box {
-                            IconButton(onClick = { showText = true }) { Icon(Icons.Filled.TextFields, "Texto") }
-                            TextMenu(showText, onDismiss = { showText = false })
-                        }
+                        IconButton(onClick = { showText = true }) { Icon(Icons.Filled.TextFields, "Aparência") }
                     },
                 )
             }
@@ -254,6 +270,19 @@ class EpubReaderActivity : AppCompatActivity() {
             }
         }
 
+        if (showText) {
+            val prefs by preferences.collectAsState()
+            val level by brightness.collectAsState()
+            AppearanceSheet(
+                preferences = prefs,
+                brightness = level,
+                onChange = ::setPreferences,
+                onBrightness = ::setBrightness,
+                onReset = ::resetAppearance,
+                onDismiss = { showText = false },
+            )
+        }
+
         remote?.let { r ->
             AlertDialog(
                 onDismissRequest = ::declineRemote,
@@ -261,29 +290,6 @@ class EpubReaderActivity : AppCompatActivity() {
                 text = { Text("Você leu até ${(r.locator.progression * 100).roundToInt()}% deste livro em outro dispositivo. Ir para lá?") },
                 confirmButton = { TextButton(onClick = ::acceptRemote) { Text("Ir para lá") } },
                 dismissButton = { TextButton(onClick = ::declineRemote) { Text("Ficar aqui") } },
-            )
-        }
-    }
-
-    @Composable
-    private fun TextMenu(expanded: Boolean, onDismiss: () -> Unit) {
-        val prefs by preferences.collectAsState()
-        DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-            DropdownMenuItem(text = { Text("Aumentar letra") }, onClick = {
-                updatePreferences { it.copy(fontSize = ((it.fontSize ?: 1.0) + 0.1).coerceAtMost(3.0)) }
-            })
-            DropdownMenuItem(text = { Text("Diminuir letra") }, onClick = {
-                updatePreferences { it.copy(fontSize = ((it.fontSize ?: 1.0) - 0.1).coerceAtLeast(0.5)) }
-            })
-            listOf(Theme.LIGHT to "Tema claro", Theme.SEPIA to "Tema sépia", Theme.DARK to "Tema escuro").forEach { (theme, label) ->
-                DropdownMenuItem(
-                    text = { Text(if (prefs.theme == theme) "✓ $label" else label) },
-                    onClick = { updatePreferences { it.copy(theme = theme) }; onDismiss() },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text(if (prefs.scroll == true) "✓ Rolagem contínua" else "Rolagem contínua") },
-                onClick = { updatePreferences { it.copy(scroll = it.scroll != true) }; onDismiss() },
             )
         }
     }
