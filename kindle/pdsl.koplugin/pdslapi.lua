@@ -19,7 +19,7 @@ local Core = require("pdslcore")
 local Api = {}
 Api.__index = Api
 
-Api.CLIENT = "PDSL-KOReader/0.1"
+Api.CLIENT = "PDSL-KOReader/0.2"
 
 local function decode(body)
     if not body or body == "" then return nil end
@@ -161,8 +161,54 @@ function Api:feed(href)
 end
 
 function Api:search(query)
-    local q = (query or ""):gsub("([^%w%-_%.~ ])", function(c) return string.format("%%%02X", c:byte()) end):gsub(" ", "+")
-    return self:request{ path = "/catalog/search?q=" .. q }
+    return self:searchWith{ q = query }
+end
+
+--- Busca com filtros (SPEC 4.3). `filters` segue Core.searchParams.
+function Api:searchWith(filters)
+    local qs = Core.queryString(Core.searchParams(filters))
+    return self:request{ path = "/catalog/search" .. (qs ~= "" and ("?" .. qs) or "") }
+end
+
+--- true se o erro é de cursor inválido ou expirado (SPEC 4.2).
+function Api.isInvalidCursor(err, status)
+    return status == 400 and type(err) == "table" and type(err.type) == "string"
+        and err.type:match("invalid%-cursor$") ~= nil
+end
+
+--[[--
+Segue `page.next` até o fim e junta os itens de `key`, sem repetir `id`.
+Cursor inválido no meio recomeça da primeira página uma vez (SPEC 4.2).
+Devolve ok, itens, primeira_resposta (com `until`, `deleted`), status.
+]]
+function Api:all(path, key, max_pages)
+    max_pages = max_pages or 50
+    for attempt = 1, 2 do
+        local items, seen, first = {}, {}, nil
+        local href, pages = path, 0
+        local failed, ferr, fstatus
+        while href and pages < max_pages do
+            local ok, res, status = self:request{ path = href }
+            if not ok then
+                failed, ferr, fstatus = true, res, status
+                break
+            end
+            first = first or res
+            for __, it in ipairs(res[key] or {}) do
+                local id = it.id or it.publicationId
+                if not id or not seen[id] then
+                    if id then seen[id] = true end
+                    items[#items + 1] = it
+                end
+            end
+            href = res.page and res.page.next or nil
+            pages = pages + 1
+        end
+        if not failed then return true, items, first end
+        if not (attempt == 1 and Api.isInvalidCursor(ferr, fstatus) and pages > 0) then
+            return false, ferr, fstatus
+        end
+    end
 end
 
 function Api:publication(id)
@@ -218,10 +264,53 @@ end
 
 function Api:progressSince(since)
     local path = "/progress"
-    if since then
-        path = path .. "?since=" .. since:gsub(":", "%%3A"):gsub("%+", "%%2B")
-    end
+    if since then path = path .. "?since=" .. Core.urlEncode(since) end
     return self:request{ path = path, timeout = "short" }
+end
+
+-- ------------------------------------------------------------------ Séries (4.9)
+
+function Api:series(id)
+    return self:request{ path = "/series/" .. id }
+end
+
+--- Todos os volumes de uma série, na ordem do servidor.
+function Api:seriesVolumes(id)
+    return self:all("/series/" .. id .. "/publications", "publications")
+end
+
+-- ------------------------------------------------------------------ Mudanças no catálogo (4.11)
+
+--- Uma consulta completa (todas as páginas). Sem `since`, só devolve `until`.
+--- Devolve ok, mudanças, until, status. 410 = histórico descartado.
+function Api:catalogChanges(since)
+    local path = "/catalog/changes"
+    if since then path = path .. "?since=" .. Core.urlEncode(since) end
+    local ok, items, first = self:all(path, "changes")
+    if not ok then return false, items, nil, first end
+    return true, items, first and first["until"]
+end
+
+-- ------------------------------------------------------------------ Anotações (7)
+
+--- Anotações não apagadas de uma publicação (todas as páginas).
+function Api:annotationsOf(publication_id)
+    return self:all("/annotations?publicationId=" .. Core.urlEncode(publication_id), "annotations")
+end
+
+--- PUT /annotations/{id}. Em 409 devolve `current` (a versão do servidor).
+function Api:putAnnotation(annotation)
+    local body = {}
+    for k, v in pairs(annotation) do
+        if k ~= "deviceId" and k ~= "receivedAt" then body[k] = v end
+    end
+    local ok, res, status, headers = self:request{
+        method = "PUT", path = "/annotations/" .. annotation.id, timeout = "short", body = body,
+    }
+    if status == 409 and type(res) == "table" and type(res.current) == "table" then
+        res = res.current
+    end
+    return ok, res, status, headers
 end
 
 return Api

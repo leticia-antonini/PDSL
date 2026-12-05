@@ -355,6 +355,371 @@ function Core.spineIndexOf(spine, href)
     end
 end
 
+-- ------------------------------------------------------------------ Versão (SPEC 2.1)
+
+--- Devolve major, minor de "0.2". nil se inválido.
+function Core.parseVersion(v)
+    local major, minor = tostring(v or ""):match("^(%d+)%.(%d+)")
+    if not major then return nil end
+    return tonumber(major), tonumber(minor)
+end
+
+Core.KNOWN_MAJOR, Core.KNOWN_MINOR = 0, 2
+
+--- "ok", "newer" (mesmo major, minor maior que o conhecido) ou "incompatible".
+function Core.versionStatus(v)
+    local major, minor = Core.parseVersion(v)
+    if not major or major ~= Core.KNOWN_MAJOR then return "incompatible" end
+    if minor > Core.KNOWN_MINOR then return "newer" end
+    return "ok"
+end
+
+function Core.hasFeature(features, name)
+    for __, f in ipairs(features or {}) do
+        if f == name then return true end
+    end
+    return false
+end
+
+-- ------------------------------------------------------------------ Busca (SPEC 4.3)
+
+local function urlEncode(s)
+    return (tostring(s):gsub("([^%w%-_%.~])", function(c) return string.format("%%%02X", c:byte()) end))
+end
+Core.urlEncode = urlEncode
+
+--[[--
+Monta a query string a partir de uma lista de pares {nome, valor}, mantendo a
+ordem e as repetições (filtros repetíveis funcionam como OU). Valores vazios
+são omitidos.
+]]
+function Core.queryString(pairs_list)
+    local parts = {}
+    for __, kv in ipairs(pairs_list) do
+        local v = kv[2]
+        if v ~= nil and tostring(v) ~= "" then
+            parts[#parts + 1] = urlEncode(kv[1]) .. "=" .. urlEncode(v)
+        end
+    end
+    return table.concat(parts, "&")
+end
+
+--- Pares da busca a partir do estado da tela de filtros.
+function Core.searchParams(f)
+    local p = {}
+    if f.q and f.q:match("%S") then p[#p + 1] = { "q", f.q } end
+    for __, a in ipairs(f.authors or {}) do p[#p + 1] = { "author", a } end
+    for __, id in ipairs(f.seriesIds or {}) do p[#p + 1] = { "seriesId", id } end
+    for __, l in ipairs(f.languages or {}) do p[#p + 1] = { "language", l } end
+    for __, m in ipairs(f.formats or {}) do p[#p + 1] = { "format", m } end
+    for __, i in ipairs(f.identifiers or {}) do p[#p + 1] = { "identifier", i } end
+    if f.sort and f.sort ~= "" then p[#p + 1] = { "sort", f.sort } end
+    return p
+end
+
+--- Divide "pt, en" ou "isbn:1 anilist:2" em lista, sem vazios.
+function Core.splitList(s)
+    local out = {}
+    for item in tostring(s or ""):gmatch("[^,;%s]+") do out[#out + 1] = item end
+    return out
+end
+
+Core.SORT_LABELS = {
+    relevance = "relevância", title = "título", added = "mais novos", published = "publicação", series = "série",
+}
+
+-- ------------------------------------------------------------------ Séries e identificadores (SPEC 4.9, 4.10)
+
+Core.SERIES_STATUS = {
+    ongoing = "em andamento", completed = "concluída", hiatus = "em pausa", cancelled = "cancelada",
+}
+
+--- Resumo de uma série: "em andamento · 41 de 42 volumes".
+function Core.seriesSummary(series)
+    local parts = {}
+    local st = series.status and Core.SERIES_STATUS[series.status]
+    if st then parts[#parts + 1] = st end
+    local n = series.publicationCount
+    if n and series.totalVolumes then
+        parts[#parts + 1] = string.format("%d de %d volumes", n, series.totalVolumes)
+    elseif n then
+        parts[#parts + 1] = string.format("%d volume%s", n, n == 1 and "" or "s")
+    end
+    return table.concat(parts, " · ")
+end
+
+local IDENTIFIERS = {
+    isbn = { "ISBN" },
+    issn = { "ISSN" },
+    asin = { "ASIN", "https://www.amazon.com/dp/%s" },
+    doi = { "DOI", "https://doi.org/%s" },
+    openlibrary = { "Open Library", "https://openlibrary.org/books/%s" },
+    ["google-books"] = { "Google Books", "https://books.google.com/books?id=%s" },
+    goodreads = { "Goodreads", "https://www.goodreads.com/book/show/%s" },
+    anilist = { "AniList", "https://anilist.co/manga/%s" },
+    myanimelist = { "MyAnimeList", "https://myanimelist.net/manga/%s" },
+    mangadex = { "MangaDex", "https://mangadex.org/title/%s" },
+    mangaupdates = { "MangaUpdates" },
+    kitsu = { "Kitsu", "https://kitsu.app/manga/%s" },
+    comicvine = { "Comic Vine", "https://comicvine.gamespot.com/x/%s/" },
+}
+
+--- Linhas legíveis dos identificadores; esquemas desconhecidos são ignorados.
+function Core.identifierLines(identifiers)
+    local lines = {}
+    for __, id in ipairs(identifiers or {}) do
+        local info = id.scheme and IDENTIFIERS[id.scheme]
+        if info and id.value then
+            local line = info[1] .. ": " .. id.value
+            if info[2] then line = line .. "\n  " .. string.format(info[2], id.value) end
+            lines[#lines + 1] = line
+        end
+    end
+    return lines
+end
+
+--- Volumes de uma série na ordem da SPEC 4.9 (posição, sem posição no fim).
+function Core.sortVolumes(pubs)
+    local function pos(p) return p.series and tonumber(p.series.position) end
+    table.sort(pubs, function(a, b)
+        local pa, pb = pos(a), pos(b)
+        if pa and pb and pa ~= pb then return pa < pb end
+        if (pa == nil) ~= (pb == nil) then return pa ~= nil end
+        if (a.title or "") ~= (b.title or "") then return (a.title or "") < (b.title or "") end
+        return (a.id or "") < (b.id or "")
+    end)
+    return pubs
+end
+
+--- Próximo volume depois de `pub_id` numa lista já ordenada.
+function Core.nextVolume(pubs, pub_id)
+    for i, p in ipairs(pubs) do
+        if p.id == pub_id then return pubs[i + 1] end
+    end
+end
+
+-- ------------------------------------------------------------------ Anotações (SPEC 7)
+
+--- UUID versão 7 em minúsculas (48 bits de milissegundos + aleatório).
+-- O LuaJIT começa sempre com a mesma semente: sem isto, dois aparelhos (ou dois
+-- inícios do KOReader no mesmo segundo) gerariam os mesmos ids.
+local seeded = false
+local function nowMs()
+    local ok, socket = pcall(require, "socket")
+    if ok and socket and socket.gettime then return math.floor(socket.gettime() * 1000) end
+    return math.floor(os.time() * 1000)
+end
+local function seedOnce()
+    if seeded then return end
+    seeded = true
+    local seed = nowMs() + math.floor(os.clock() * 1e6)
+    local f = io.open("/dev/urandom", "rb")
+    if f then
+        local b = f:read(4) or ""
+        f:close()
+        for i = 1, #b do seed = seed * 256 + b:byte(i) end
+    end
+    math.randomseed(seed % 2147483647)
+end
+
+function Core.uuid7(now_ms, rand)
+    if not rand then seedOnce() end
+    rand = rand or math.random
+    now_ms = now_ms or nowMs()
+    local hex = string.format("%012x", now_ms)
+    local function r(n)
+        local t = {}
+        for i = 1, n do t[i] = string.format("%x", rand(0, 15)) end
+        return table.concat(t)
+    end
+    local variant = string.format("%x", 8 + rand(0, 3))
+    return hex:sub(1, 8) .. "-" .. hex:sub(9, 12) .. "-7" .. r(3) .. "-" .. variant .. r(3) .. "-" .. r(12)
+end
+
+--- "2026-12-05 11:40:03" (hora local do KOReader) -> segundos desde a época.
+function Core.parseLocalDatetime(s)
+    local y, mo, d, h, mi, sec = tostring(s or ""):match("^(%d+)%-(%d+)%-(%d+) (%d+):(%d+):(%d+)")
+    if not y then return nil end
+    return os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+                    hour = tonumber(h), min = tonumber(mi), sec = tonumber(sec) }
+end
+
+--- Segundos desde a época -> "2026-12-05 11:40:03" na hora local.
+function Core.formatLocalDatetime(t)
+    return os.date("%Y-%m-%d %H:%M:%S", math.floor(t))
+end
+
+-- Cores do KOReader <-> cores do PDSL (7.2).
+local TO_PDSL_COLOR = {
+    yellow = "yellow", red = "pink", orange = "orange", green = "green", olive = "green",
+    cyan = "blue", blue = "blue", purple = "purple", gray = "yellow",
+}
+local FROM_PDSL_COLOR = {
+    yellow = "yellow", green = "green", blue = "blue", pink = "red", purple = "purple", orange = "orange",
+}
+function Core.colorToPdsl(c) return c and TO_PDSL_COLOR[c] or nil end
+function Core.colorFromPdsl(c) return FROM_PDSL_COLOR[c or "yellow"] or "yellow" end
+
+local TO_STYLE = { lighten = "highlight", invert = "highlight", underscore = "underline", strikeout = "strikeout" }
+local FROM_STYLE = { highlight = "lighten", underline = "underscore", strikeout = "strikeout" }
+function Core.drawerToStyle(d) return TO_STYLE[d or "lighten"] or "highlight" end
+function Core.styleToDrawer(s) return FROM_STYLE[s or "highlight"] or "lighten" end
+
+--- Caixas em coordenadas da página (x, y, w, h) -> frações de 0 a 1 (7.2).
+function Core.normalizeRects(boxes, page_w, page_h)
+    local out = {}
+    if not page_w or not page_h or page_w <= 0 or page_h <= 0 then return out end
+    for __, b in ipairs(boxes or {}) do
+        local x = Core.clamp01(b.x / page_w)
+        local y = Core.clamp01(b.y / page_h)
+        local w = math.min(Core.clamp01(b.w / page_w), 1 - x)
+        local h = math.min(Core.clamp01(b.h / page_h), 1 - y)
+        if w > 0 and h > 0 then
+            out[#out + 1] = { x = Core.round4(x), y = Core.round4(y),
+                              w = math.floor(w * 10000) / 10000, h = math.floor(h * 10000) / 10000 }
+        end
+    end
+    return out
+end
+
+function Core.denormalizeRects(rects, page_w, page_h)
+    local out = {}
+    for __, r in ipairs(rects or {}) do
+        out[#out + 1] = { x = r.x * page_w, y = r.y * page_h, w = r.w * page_w, h = r.h * page_h }
+    end
+    return out
+end
+
+--- Corta um texto em até n caracteres UTF-8 (pelo começo ou pelo fim).
+function Core.utf8Cut(s, n, from_end)
+    if not s then return nil end
+    local chars = {}
+    for ch in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do chars[#chars + 1] = ch end
+    if #chars <= n then return s end
+    if from_end then
+        return table.concat(chars, "", #chars - n + 1, #chars)
+    end
+    return table.concat(chars, "", 1, n)
+end
+
+--- Assinatura do conteúdo de uma anotação do KOReader, para detectar edições.
+function Core.annotationSignature(item)
+    local function pos(p)
+        if type(p) == "table" then
+            return string.format("%s:%.1f:%.1f", tostring(p.page), p.x or 0, p.y or 0)
+        end
+        return tostring(p)
+    end
+    return table.concat({
+        item.drawer and "h" or "b", pos(item.page), pos(item.pos0), pos(item.pos1),
+        item.text or "", item.note or "", item.color or "", item.drawer or "",
+    }, "\1")
+end
+
+--- Tipo PDSL de uma anotação do KOReader (mantém "note" vinda de outro cliente).
+function Core.annotationKind(item)
+    if item.drawer then return "highlight" end
+    if item.pdsl_kind == "note" and item.note and item.note:match("%S") then return "note" end
+    return "bookmark"
+end
+
+-- ------------------------------------------------------------------ Novidades do catálogo (SPEC 4.11 e 8.7)
+
+local function numberText(part)
+    local n = part.number or part.index
+    if type(n) == "number" and n == math.floor(n) then return tostring(math.floor(n)) end
+    return tostring(n)
+end
+
+--- "capítulo 4", "capítulos 4 a 7" ou "capítulos 4, 6 e 9".
+function Core.partsText(parts)
+    local nums = {}
+    for __, p in ipairs(parts) do nums[#nums + 1] = p end
+    local function idx(p) return (p.part or p).index or 0 end
+    table.sort(nums, function(a, b) return idx(a) < idx(b) end)
+    if #nums == 1 then return "capítulo " .. numberText(nums[1].part or nums[1]) end
+    local list, contiguous = {}, true
+    for i, p in ipairs(nums) do
+        local part = p.part or p
+        list[i] = numberText(part)
+        if i > 1 and (part.index or 0) ~= ((nums[i - 1].part or nums[i - 1]).index or 0) + 1 then contiguous = false end
+    end
+    if contiguous then return "capítulos " .. list[1] .. " a " .. list[#list] end
+    local last = table.remove(list)
+    return "capítulos " .. table.concat(list, ", ") .. " e " .. last
+end
+
+--[[--
+Transforma mudanças do catálogo em avisos, seguindo a SPEC 8.7.
+
+@param changes lista de mudanças (4.11), em ordem
+@param ctx { reading = {pubId=true}, series = {seriesId=true}, seen = {changeId=true},
+             prefs = { new_parts = bool, new_volumes = bool, others = bool }, server = nome }
+@return lista de { text, publicationId, fileId? }
+]]
+function Core.notificationsFor(changes, ctx)
+    local prefs = ctx.prefs or {}
+    local by_pub, order, others = {}, {}, {}
+    local volumes_by_series, series_order = {}, {}
+    for __, c in ipairs(changes or {}) do
+        if not (ctx.seen and ctx.seen[c.id]) then
+            local pub = c.publication
+            if c.type == "publication.updated" and pub and c.newParts and #c.newParts > 0
+                and ctx.reading and ctx.reading[pub.id] then
+                if prefs.new_parts ~= false then
+                    if not by_pub[pub.id] then
+                        by_pub[pub.id] = { pub = pub, parts = {} }
+                        order[#order + 1] = pub.id
+                    end
+                    for __, np in ipairs(c.newParts) do table.insert(by_pub[pub.id].parts, np) end
+                end
+            elseif c.type == "publication.added" and pub then
+                local sid = pub.series and pub.series.id
+                if sid and ctx.series and ctx.series[sid] then
+                    if prefs.new_volumes ~= false then
+                        if not volumes_by_series[sid] then
+                            volumes_by_series[sid] = { name = pub.series.name, pubs = {} }
+                            series_order[#series_order + 1] = sid
+                        end
+                        table.insert(volumes_by_series[sid].pubs, pub)
+                    end
+                elseif prefs.others then
+                    others[#others + 1] = pub
+                end
+            end
+        end
+    end
+    local out = {}
+    for __, id in ipairs(order) do
+        local e = by_pub[id]
+        table.sort(e.parts, function(a, b) return ((a.part or {}).index or 0) < ((b.part or {}).index or 0) end)
+        local first = e.parts[1]
+        local verb = #e.parts == 1 and " disponível" or " disponíveis"
+        out[#out + 1] = {
+            text = (e.pub.title or "?") .. ": " .. Core.partsText(e.parts) .. verb,
+            publicationId = id, fileId = first and first.fileId,
+        }
+    end
+    for __, sid in ipairs(series_order) do
+        local e = volumes_by_series[sid]
+        Core.sortVolumes(e.pubs)
+        local text
+        if #e.pubs == 1 then
+            local pos = e.pubs[1].series.position
+            text = "Novo volume de " .. (e.name or "?") .. (pos and (": volume " .. numberText({ number = pos })) or "")
+        else
+            text = string.format("%d volumes novos de %s", #e.pubs, e.name or "?")
+        end
+        out[#out + 1] = { text = text, publicationId = e.pubs[1].id }
+    end
+    if #others == 1 then
+        out[#out + 1] = { text = "Novo livro: " .. (others[1].title or "?"), publicationId = others[1].id }
+    elseif #others > 1 then
+        out[#out + 1] = { text = string.format("%d novos livros em %s", #others, ctx.server or "PDSL") }
+    end
+    return out
+end
+
 -- ------------------------------------------------------------------ Diversos
 
 --- Junta a URL da api com um href relativo do servidor.

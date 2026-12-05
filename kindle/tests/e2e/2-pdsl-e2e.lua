@@ -104,6 +104,18 @@ step(6, function()
     check(loc and loc.href == "OEBPS/Text/c2.xhtml", "foi para o capítulo salvo pelo outro aparelho")
     check(loc and math.abs(loc.chapterProgression - 0.5) < 0.1, "meio do capítulo 2 (±10%)")
     screenshot("3-epub-sincronizado")
+    -- Anotações do outro aparelho viraram destaque e marcador no KOReader.
+    local anns = r.annotation.annotations
+    local hl, bm
+    for __, a in ipairs(anns) do
+        if a.pdsl_id == "0193969e-b2b0-7000-8000-000000000001" then hl = a end
+        if a.pdsl_id == "0193969e-b2b0-7000-8000-000000000002" then bm = a end
+    end
+    check(hl and hl.drawer and hl.text == "Parágrafo 10 do capítulo 2." and hl.note == "do celular", "destaque do celular no KOReader")
+    check(hl and hl.color == "green", "cor do destaque")
+    check(bm and not bm.drawer, "marcador do celular no KOReader")
+    -- Cria um marcador aqui; ele deve subir ao fechar o livro.
+    r.bookmark:toggleBookmark()
     -- Lê mais um pouco: três telas para a frente.
     for _ = 1, 3 do r:handleEvent(Event:new("GotoViewRel", 1)) end
     state.after = p:currentLocator()
@@ -125,6 +137,11 @@ step(3, function()
         and math.abs(prog.locator.chapterProgression - state.after.chapterProgression) < 0.001,
         "posição enviada = posição lida")
     check(next(p.s.pending) == nil, "nada pendente")
+    local aok, list = p:api():annotationsOf(state["Livro de Teste"])
+    check(aok and #list == 3, "servidor tem 3 anotações (veio " .. tostring(aok and #list) .. ")")
+    local kinds = {}
+    for __, a in ipairs(list) do kinds[a.kind] = (kinds[a.kind] or 0) + 1 end
+    check(kinds.bookmark == 2 and kinds.highlight == 1, "2 marcadores e 1 destaque no servidor")
     p:openBook(state.pdf)
 end)
 
