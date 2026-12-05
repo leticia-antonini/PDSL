@@ -16,6 +16,7 @@ coil = "3.6.3"
 readium = "3.4.0"
 junrar = "8.1.2"
 junit = "4.13.2"
+desugar = "2.1.5"
 materialIcons = "1.7.8"
 
 [libraries]
@@ -49,6 +50,7 @@ readium-shared = { module = "org.readium.kotlin-toolkit:readium-shared", version
 readium-streamer = { module = "org.readium.kotlin-toolkit:readium-streamer", version.ref = "readium" }
 readium-navigator = { module = "org.readium.kotlin-toolkit:readium-navigator", version.ref = "readium" }
 junrar = { module = "com.github.junrar:junrar", version.ref = "junrar" }
+desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugar" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

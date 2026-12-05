@@ -41,7 +41,7 @@ sealed interface PageReaderState {
         val mode: ReaderMode,
         /** Muda a cada arquivo aberto, para recriar o pager/lista. */
         val generation: Int,
-    ) {
+    ) : PageReaderState {
         val file: PubFile get() = sequence[partIndex]
         val hasNextPart: Boolean get() = partIndex < sequence.lastIndex
         val hasPreviousPart: Boolean get() = partIndex > 0
