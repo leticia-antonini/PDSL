@@ -112,7 +112,7 @@ fun ConnectScreen() {
                         username = username,
                         token = response.token,
                         deviceId = response.deviceId,
-                    ),
+                    ).withDiscovery(discovery),
                 )
                 container.onForeground()
             } catch (e: ApiException) {

@@ -8,7 +8,12 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import dev.pdsl.reader.data.AnnotationManager
+import dev.pdsl.reader.data.CatalogNotifier
 import dev.pdsl.reader.data.DeviceInfo
+import dev.pdsl.reader.data.ServerEvent
+import dev.pdsl.reader.notify.NotificationSettings
+import dev.pdsl.reader.notify.Notifications
 import dev.pdsl.reader.data.DownloadManager
 import dev.pdsl.reader.data.EventsClient
 import dev.pdsl.reader.data.LocalStore
@@ -84,10 +89,18 @@ class AppContainer(val app: Application) {
         install(WebSockets)
     }
 
-    val api = PdslApi(http, json, sessions)
+    val api = PdslApi(http, json, apiBase = { sessions.current?.api })
     val store = LocalStore(File(app.filesDir, "state.json"), json)
     val events = EventsClient(http, json, sessions, scope, onUnauthorized = { signOutLocally() })
     val sync = SyncManager(api, store, sessions, events, scope)
+    val annotations = AnnotationManager(api, store, { sessions.current }, events.events, scope, clock = { sync.now() })
+    val notificationSettings = NotificationSettings(app)
+    val notifications = Notifications(app)
+    val catalogNotifier = CatalogNotifier(
+        api, store, session = { sessions.current },
+        prefs = { notificationSettings.value.value },
+        post = { notifications.post(it) },
+    )
     val downloads = DownloadManager(File(app.filesDir, "books"), okHttp, api, store, scope)
     val readers = ReaderRepository(app, this)
 
@@ -99,12 +112,50 @@ class AppContainer(val app: Application) {
 
     init {
         scope.launch { api.unauthorized.collect { signOutLocally() } }
+        scope.launch {
+            events.events.collect { event ->
+                if (event is ServerEvent.CatalogChanged) runCatching { catalogNotifier.onLive(event.change) }
+            }
+        }
+        scope.launch {
+            // Liga, desliga ou muda o intervalo da tarefa periódica quando o usuário mexe nas opções.
+            notificationSettings.value.collect { scheduleCatalogWork() }
+        }
+    }
+
+    fun scheduleCatalogWork() {
+        val session = sessions.current
+        notifications.schedule(session != null && session.hasCatalogEvents, notificationSettings.value.value)
     }
 
     fun onForeground() {
         if (sessions.current == null) return
         events.start()
-        scope.launch { sync.syncAll() }
+        scope.launch {
+            refreshDiscovery()
+            scheduleCatalogWork()
+            sync.syncAll()
+            annotations.syncAll()
+            // Marca o ponto de partida das notificações na primeira vez (SPEC 8.7).
+            runCatching { catalogNotifier.poll() }
+        }
+    }
+
+    /**
+     * Relê `/.well-known/pdsl` a cada vez que o app abre: o servidor pode ter sido
+     * atualizado (ex.: da 0.1 para a 0.2) e ganhado capacidades novas.
+     */
+    private suspend fun refreshDiscovery() {
+        val session = sessions.current ?: return
+        val discovery = runCatching { api.discover(session.serverUrl).second }.getOrNull() ?: return
+        val updated = session.withDiscovery(discovery).copy(api = session.api)
+        if (updated == session || sessions.current?.token != session.token) return
+        sessions.save(updated)
+        if (EventsClient.topicsFor(updated) != EventsClient.topicsFor(session)) {
+            events.stop()
+            events.start()
+        }
+        scheduleCatalogWork()
     }
 
     fun onBackground() {
@@ -116,6 +167,7 @@ class AppContainer(val app: Application) {
     /** Sessão revogada ou logout: apaga token, posições e downloads deste aparelho. */
     fun signOutLocally() {
         events.stop()
+        notifications.schedule(false, notificationSettings.value.value)
         sessions.clear()
         downloads.deleteAll()
         store.clear()
@@ -124,7 +176,7 @@ class AppContainer(val app: Application) {
 }
 
 private object BuildConfigVersion {
-    const val NAME = "0.1.0"
+    const val NAME = "0.2.0"
 }
 
 /** Conta atividades visíveis para saber quando o app vai para segundo plano. */

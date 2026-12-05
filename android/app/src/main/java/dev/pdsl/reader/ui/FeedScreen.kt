@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pdsl.reader.container
+import dev.pdsl.reader.data.ApiException
 import dev.pdsl.reader.data.Feed
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
@@ -75,6 +76,7 @@ fun FeedContent(
     onOpenPublication: (String) -> Unit,
     onOpenFeed: (String, String) -> Unit,
     loader: (suspend (String) -> Feed)? = null,
+    header: (@Composable () -> Unit)? = null,
 ) {
     val container = LocalContext.current.container
     val load: suspend (String) -> Feed = loader ?: { container.api.feed(it) }
@@ -85,7 +87,12 @@ fun FeedContent(
     val gridState = rememberLazyGridState()
 
     suspend fun first() {
-        state = try { Load.Ok(load(href)) } catch (e: Exception) { Load.Error(e.message ?: "Erro ao carregar") }
+        state = try {
+            val feed = load(href)
+            Load.Ok(feed.copy(publications = feed.publications.distinctBy { it.id }))
+        } catch (e: Exception) {
+            Load.Error(e.message ?: "Erro ao carregar")
+        }
     }
     LaunchedEffect(href) { first() }
 
@@ -102,7 +109,12 @@ fun FeedContent(
         loadingMore = true
         try {
             val more = container.api.feed(next)
-            state = Load.Ok(feed.copy(publications = feed.publications + more.publications, page = more.page))
+            // Itens repetidos entre páginas são descartados pelo `id` (SPEC 4.2).
+            val merged = (feed.publications + more.publications).distinctBy { it.id }
+            state = Load.Ok(feed.copy(publications = merged, page = more.page))
+        } catch (e: ApiException) {
+            // Cursor vencido: recomeça da primeira página (SPEC 4.2).
+            if (e.isInvalidCursor) first()
         } catch (_: Exception) {
         } finally {
             loadingMore = false
@@ -120,6 +132,7 @@ fun FeedContent(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
+            if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
             items(s.value.navigation, span = { GridItemSpan(maxLineSpan) }) { link ->
                 ListItem(
                     headlineContent = { Text(link.title) },
@@ -140,42 +153,6 @@ fun FeedContent(
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
-@Composable
-fun SearchScreen(onBack: () -> Unit, onOpenPublication: (String) -> Unit, onOpenFeed: (String, String) -> Unit) {
-    val container = LocalContext.current.container
-    var query by remember { mutableStateOf("") }
-    var submitted by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
-        snapshotFlow { query.trim() }.debounce(400).filter { it.length >= 2 }.collect { submitted = it }
-    }
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    OutlinedTextField(
-                        value = query, onValueChange = { query = it },
-                        placeholder = { Text("Título, autor ou série") },
-                        singleLine = true, modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
-                    )
-                },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Voltar") } },
-            )
-        },
-    ) { padding ->
-        Box(Modifier.padding(padding)) {
-            if (submitted.isNotEmpty()) {
-                FeedContent(
-                    href = "search:$submitted",
-                    onOpenPublication = onOpenPublication,
-                    onOpenFeed = onOpenFeed,
-                    loader = { container.api.search(submitted) },
-                )
             }
         }
     }

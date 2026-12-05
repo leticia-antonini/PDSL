@@ -13,7 +13,16 @@ data class Discovery(
     val auth: AuthInfo,
     val formats: List<String> = emptyList(),
     val features: List<String> = emptyList(),
+    /** Filtros e ordenações aceitos em `/catalog/search` (SPEC 2 e 4.3). Novo na 0.2. */
+    val search: SearchInfo? = null,
+    val limits: Limits? = null,
 )
+
+@Serializable
+data class SearchInfo(val filters: List<String> = emptyList(), val sort: List<String> = emptyList())
+
+@Serializable
+data class Limits(val pageSize: Int? = null, val annotationNote: Int? = null, val annotationText: Int? = null)
 
 @Serializable
 data class AuthInfo(
@@ -60,13 +69,13 @@ data class Feed(
 data class NavLink(val title: String, val href: String, val count: Int? = null)
 
 @Serializable
-data class PageInfo(val size: Int? = null, val next: String? = null)
+data class PageInfo(val size: Int? = null, val next: String? = null, val total: Int? = null)
 
 @Serializable
 data class Contributor(val name: String, val role: String? = null)
 
 @Serializable
-data class SeriesInfo(val name: String, val position: Double? = null)
+data class SeriesInfo(val id: String? = null, val name: String, val position: Double? = null)
 
 @Serializable
 data class Identifier(val scheme: String, val value: String)
@@ -209,10 +218,108 @@ data class DeletedProgress(val publicationId: String, val deviceId: String? = nu
 data class ProgressPage(
     val progress: List<Progress> = emptyList(),
     val deleted: List<DeletedProgress> = emptyList(),
+    /** Horário do servidor a usar como próximo `since` (SPEC 4.2.1). Novo na 0.2. */
+    val until: String? = null,
     val page: PageInfo? = null,
 )
 
-/** Problem Details (SPEC 8). */
+// ---------------------------------------------------------------- Séries (SPEC 4.9)
+
+/** Série completa, de `GET /series` e `GET /series/{id}`. */
+@Serializable
+data class Series(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+    val authors: List<Contributor> = emptyList(),
+    val language: String? = null,
+    /** `ongoing`, `completed`, `hiatus` ou `cancelled`. */
+    val status: String? = null,
+    val totalVolumes: Int? = null,
+    val publicationCount: Int? = null,
+    val identifiers: List<Identifier> = emptyList(),
+    val cover: Cover? = null,
+    val addedAt: String? = null,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class SeriesPage(val series: List<Series> = emptyList(), val page: PageInfo? = null)
+
+// ---------------------------------------------------------------- Mudanças no catálogo (SPEC 4.11)
+
+@Serializable
+data class NewPart(val fileId: String, val mediaType: String? = null, val part: PartInfo? = null)
+
+@Serializable
+data class CatalogChange(
+    val id: String,
+    val at: String? = null,
+    /** `publication.added`, `publication.updated` ou `publication.removed`. */
+    val type: String,
+    val publication: Publication? = null,
+    val fields: List<String> = emptyList(),
+    val newParts: List<NewPart> = emptyList(),
+    val publicationId: String? = null,
+) {
+    val targetId: String? get() = publication?.id ?: publicationId
+
+    companion object {
+        const val ADDED = "publication.added"
+        const val UPDATED = "publication.updated"
+        const val REMOVED = "publication.removed"
+    }
+}
+
+@Serializable
+data class ChangesPage(
+    val changes: List<CatalogChange> = emptyList(),
+    val until: String? = null,
+    val page: PageInfo? = null,
+)
+
+// ---------------------------------------------------------------- Anotações (SPEC 7)
+
+/** Região de uma página, em frações de 0 a 1 da largura/altura (SPEC 7.2). */
+@Serializable
+data class Rect(val x: Double, val y: Double, val w: Double, val h: Double)
+
+@Serializable
+data class Annotation(
+    val id: String,
+    val publicationId: String,
+    val kind: String,
+    val createdAt: String,
+    val updatedAt: String,
+    val fileId: String? = null,
+    val fileSha256: String? = null,
+    val locator: Locator? = null,
+    val end: Locator? = null,
+    val rects: List<Rect>? = null,
+    val color: String? = null,
+    val style: String? = null,
+    val note: String? = null,
+    val deleted: Boolean = false,
+    val deviceId: String? = null,
+    val receivedAt: String? = null,
+) {
+    companion object {
+        const val BOOKMARK = "bookmark"
+        const val HIGHLIGHT = "highlight"
+        const val NOTE = "note"
+
+        val COLORS = listOf("yellow", "green", "blue", "pink", "purple", "orange")
+    }
+}
+
+@Serializable
+data class AnnotationPage(
+    val annotations: List<Annotation> = emptyList(),
+    val until: String? = null,
+    val page: PageInfo? = null,
+)
+
+/** Problem Details (SPEC 10). */
 @Serializable
 data class Problem(
     val type: String? = null,

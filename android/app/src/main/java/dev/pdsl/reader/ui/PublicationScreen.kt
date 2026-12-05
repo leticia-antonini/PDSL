@@ -1,5 +1,6 @@
 package dev.pdsl.reader.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pdsl.reader.container
 import dev.pdsl.reader.data.DownloadState
+import dev.pdsl.reader.data.ExternalIds
+import dev.pdsl.reader.data.SeriesOrder
 import dev.pdsl.reader.data.MediaTypes
 import dev.pdsl.reader.data.PubFile
 import dev.pdsl.reader.data.Publication
@@ -65,7 +68,13 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PublicationScreen(publicationId: String, onBack: () -> Unit, onOpenPaged: (fileId: String) -> Unit) {
+fun PublicationScreen(
+    publicationId: String,
+    onBack: () -> Unit,
+    onOpenPaged: (fileId: String) -> Unit,
+    onOpenSeries: (id: String, title: String) -> Unit,
+    onSearchAuthor: (String) -> Unit,
+) {
     val context = LocalContext.current
     val container = context.container
     val scope = rememberCoroutineScope()
@@ -141,18 +150,27 @@ fun PublicationScreen(publicationId: String, onBack: () -> Unit, onOpenPaged: (f
             when (val s = state) {
                 Load.Loading -> CenteredLoading()
                 is Load.Error -> ErrorMessage(s.message, onRetry = { scope.launch { state = Load.Loading; load() } })
-                is Load.Ok -> PublicationDetails(s.value, opening, onRead = ::open)
+                is Load.Ok -> PublicationDetails(s.value, opening, onRead = ::open, onOpenSeries, onSearchAuthor)
             }
         }
     }
 }
 
 @Composable
-private fun PublicationDetails(pub: Publication, opening: Boolean, onRead: (String?) -> Unit) {
+private fun PublicationDetails(
+    pub: Publication,
+    opening: Boolean,
+    onRead: (String?) -> Unit,
+    onOpenSeries: (String, String) -> Unit,
+    onSearchAuthor: (String) -> Unit,
+) {
     val container = LocalContext.current.container
+    val session by container.sessions.session.collectAsStateWithLifecycle()
+
     val local by container.store.state.collectAsStateWithLifecycle()
     val downloads by container.downloads.states.collectAsStateWithLifecycle()
     val progress = local.progress[pub.id]?.progress
+    val annotationCount = local.annotations.values.count { it.annotation.publicationId == pub.id && !it.annotation.deleted }
     val files = pub.files.filter { it.mediaType in MediaTypes.supported }
     val wholeFiles = files.filter { it.part == null }
     val partGroups = files.filter { it.part != null }.groupBy { it.mediaType }
@@ -167,11 +185,24 @@ private fun PublicationDetails(pub: Publication, opening: Boolean, onRead: (Stri
                     Text(pub.title, style = MaterialTheme.typography.titleLarge)
                     pub.subtitle?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
                     if (pub.authors.isNotEmpty()) {
-                        Text(pub.authors.joinToString { it.name }, style = MaterialTheme.typography.bodyMedium)
+                        // Tocar num autor busca os outros livros dele (filtro `author`, SPEC 4.3).
+                        val canFilter = session?.searchFilters?.contains("author") == true
+                        Text(
+                            pub.authors.joinToString { it.name },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (canFilter) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Unspecified,
+                            modifier = if (canFilter) Modifier.clickable { onSearchAuthor(pub.authors.first().name) } else Modifier,
+                        )
                     }
                     pub.series?.let { series ->
-                        val pos = series.position?.let { if (it % 1.0 == 0.0) " #${it.toInt()}" else " #$it" } ?: ""
-                        Text("Série: ${series.name}$pos", style = MaterialTheme.typography.bodySmall)
+                        val pos = SeriesOrder.positionLabel(series.position)?.let { " · volume $it" } ?: ""
+                        val seriesId = series.id
+                        Text(
+                            "Série: ${series.name}$pos",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (seriesId != null) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Unspecified,
+                            modifier = if (seriesId != null) Modifier.clickable { onOpenSeries(seriesId, series.name) } else Modifier,
+                        )
                     }
                     listOfNotNull(pub.publisher, pub.published?.take(4), pub.language).takeIf { it.isNotEmpty() }?.let {
                         Text(it.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
@@ -214,6 +245,16 @@ private fun PublicationDetails(pub: Publication, opening: Boolean, onRead: (Stri
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
+            if (annotationCount > 0) {
+                Text(
+                    if (annotationCount == 1) "1 marcador ou anotação" else "$annotationCount marcadores e anotações",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        if (ExternalIds.known(pub.identifiers).isNotEmpty()) {
+            item { Box(Modifier.padding(top = 12.dp)) { IdentifierChips(pub.identifiers) } }
         }
 
         if (wholeFiles.isNotEmpty()) {

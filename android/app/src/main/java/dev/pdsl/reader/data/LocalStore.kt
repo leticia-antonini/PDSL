@@ -16,6 +16,14 @@ data class LocalProgress(
 )
 
 @Serializable
+data class LocalAnnotation(
+    /** Lápides (`deleted: true`) ficam guardadas até o servidor aceitar a exclusão. */
+    val annotation: Annotation,
+    /** `true` enquanto o servidor ainda não aceitou esta versão (SPEC 7.6). */
+    val dirty: Boolean,
+)
+
+@Serializable
 data class DownloadedFile(
     val fileId: String,
     val publicationId: String,
@@ -31,8 +39,17 @@ data class LocalState(
     val downloads: Map<String, DownloadedFile> = emptyMap(),
     /** Publicações com algum arquivo baixado, para a biblioteca funcionar offline. */
     val publications: Map<String, Publication> = emptyMap(),
-    /** Data (relógio do servidor) da última sincronização em lote bem-sucedida. */
+    /** `until` da última sincronização de progresso bem-sucedida (SPEC 4.2.1). */
     val lastSync: String? = null,
+    val annotations: Map<String, LocalAnnotation> = emptyMap(),
+    /** `until` da última sincronização de anotações. */
+    val annotationsSince: String? = null,
+    /** `until` da última consulta a `/catalog/changes` (SPEC 8.7). */
+    val catalogSince: String? = null,
+    /** `id` das últimas mudanças do catálogo já tratadas, para não notificar duas vezes. */
+    val seenChanges: List<String> = emptyList(),
+    /** Série de cada publicação com progresso, para saber em quais séries o usuário já leu. */
+    val seriesOf: Map<String, String> = emptyMap(),
 )
 
 /**

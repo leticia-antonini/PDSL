@@ -42,7 +42,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
-/** Conta e dispositivos conectados (SPEC 3.3): revogar um aparelho perdido ou sair. */
+/** Conta, notificações e dispositivos conectados (SPEC 3.3): revogar um aparelho perdido ou sair. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DevicesScreen(onBack: () -> Unit) {
@@ -60,7 +60,7 @@ fun DevicesScreen(onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Conta e dispositivos") },
+                title = { Text("Conta e configurações") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Voltar") } },
             )
         },
@@ -70,7 +70,11 @@ fun DevicesScreen(onBack: () -> Unit) {
                 item {
                     Text(session?.username ?: "", style = MaterialTheme.typography.titleLarge)
                     Text(session?.serverName ?: session?.serverUrl ?: "", style = MaterialTheme.typography.bodyMedium)
-                    Text(session?.serverUrl ?: "", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        listOfNotNull(session?.serverUrl, session?.pdslVersion?.let { "PDSL $it" }).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    NotificationSettingsSection()
                     SectionTitle("Dispositivos conectados")
                 }
                 when (val s = state) {

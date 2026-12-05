@@ -54,7 +54,8 @@ class SyncManager(
                 when (event) {
                     is ServerEvent.Ready -> onReady(event)
                     is ServerEvent.ProgressUpdated -> mergeRemote(event.progress)
-                    is ServerEvent.ProgressDeleted -> applyDeletion(event.publicationId, null)
+                    is ServerEvent.ProgressDeleted -> applyDeletion(event.publicationId, Rfc3339.parse(event.deletedAt))
+                    else -> Unit
                 }
             }
         }
@@ -167,13 +168,19 @@ class SyncManager(
     suspend fun syncAll(serverTime: Instant? = null) = pullLock.withLock {
         if (sessions.current?.hasProgress == false) return@withLock
         pushAllDirty()
-        val startedAt = serverTime ?: now()
         try {
-            val page = api.progressSince(store.value.lastSync)
+            val since = store.value.lastSync
+            val page = try {
+                api.progressSince(since)
+            } catch (e: ApiException) {
+                // 410: o servidor descartou o histórico; sincronização completa (SPEC 4.2.1).
+                if (e.isSinceTooOld && since != null) api.progressSince(null) else throw e
+            }
             page.progress.forEach { mergeRemote(it) }
             page.deleted.forEach { applyDeletion(it.publicationId, Rfc3339.parse(it.deletedAt)) }
-            // Margem de alguns segundos para não perder gravações simultâneas.
-            val mark = Rfc3339.format(startedAt.minus(Duration.ofSeconds(5)))
+            // O próximo `since` é o `until` do servidor, nunca o relógio do aparelho. Um servidor
+            // 0.1 não manda `until`: aí vale o horário do servidor recebido no `ready`, com margem.
+            val mark = page.until ?: Rfc3339.format((serverTime ?: now()).minus(Duration.ofSeconds(5)))
             store.update { it.copy(lastSync = mark) }
         } catch (e: Exception) {
             Log.d(TAG, "Sincronização em lote falhou: ${e.message}")
