@@ -18,6 +18,7 @@ with zipfile.ZipFile(os.path.join(out, "Livro de Teste.epub"), "w") as z:
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
 <dc:identifier id="id">urn:uuid:12345678-1234-1234-1234-123456789012</dc:identifier>
+<dc:identifier>urn:isbn:9788573517897</dc:identifier>
 <dc:title>Livro de Teste</dc:title><dc:creator>Autora Exemplo</dc:creator><dc:language>pt-BR</dc:language>
 <meta property="dcterms:modified">2026-12-05T00:00:00Z</meta>
 </metadata>
@@ -77,3 +78,16 @@ for cap, n in ((1, 3), (2, 2)):
     with zipfile.ZipFile(os.path.join(out, "Manga Teste", f"Capitulo {cap:02d}.cbz"), "w") as z:
         for p in range(1, n + 1):
             z.writestr(f"{p:02d}.png", png)
+
+# Dois volumes de uma série (ComicInfo.xml), para /series e "próximo volume".
+for vol in (1, 2):
+    with zipfile.ZipFile(os.path.join(out, f"Saga Vol {vol}.cbz"), "w") as z:
+        z.writestr("ComicInfo.xml", f"""<?xml version="1.0"?>
+<ComicInfo><Title>Saga {vol}</Title><Series>Saga</Series><Number>{vol}</Number><LanguageISO>pt</LanguageISO></ComicInfo>""")
+        z.writestr("01.png", png)
+
+# Fica fora da importação inicial: o teste importa no meio, para gerar uma mudança no catálogo.
+with zipfile.ZipFile(os.path.join(out, "Extra.cbz"), "w") as z:
+    z.writestr("ComicInfo.xml", """<?xml version="1.0"?>
+<ComicInfo><Title>Saga 3</Title><Series>Saga</Series><Number>3</Number></ComicInfo>""")
+    z.writestr("01.png", png)

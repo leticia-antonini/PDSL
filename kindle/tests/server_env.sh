@@ -18,11 +18,11 @@ SERVER_PID=$!
 for _ in $(seq 60); do curl -sf "$PDSL_ADDRESS/.well-known/pdsl" >/dev/null && break; sleep 1; done
 
 # Importa cada item da pasta pelo admin (precisa do cookie e do token CSRF).
-JAR=$WORK/cookies
-curl -sf -c "$JAR" -o /dev/null --data-urlencode "username=$PDSL_USER" --data-urlencode "password=$PDSL_PASS" \
+export PDSL_JAR=$WORK/cookies
+curl -sf -c "$PDSL_JAR" -o /dev/null --data-urlencode "username=$PDSL_USER" --data-urlencode "password=$PDSL_PASS" \
   "$PDSL_ADDRESS/admin/login"
-CSRF=$(curl -sf -b "$JAR" "$PDSL_ADDRESS/admin/import" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"$//')
-for name in "Livro de Teste.epub" "Manual de Teste.pdf" "Manga Teste"; do
-  curl -sf -b "$JAR" -o /dev/null --data-urlencode "csrf=$CSRF" --data-urlencode "name=$name" \
-    "$PDSL_ADDRESS/admin/import"
+# admin_import.sh NOME: importa um item da pasta de importação (usado também pelos testes).
+export PDSL_IMPORT_CMD=$PWD/kindle/tests/admin_import.sh
+for name in "Livro de Teste.epub" "Manual de Teste.pdf" "Manga Teste" "Saga Vol 1.cbz" "Saga Vol 2.cbz"; do
+  "$PDSL_IMPORT_CMD" "$name"
 done

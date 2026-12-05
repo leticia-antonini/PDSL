@@ -26,8 +26,10 @@ local util = require("util")
 local T = require("ffi/util").template
 local _ = require("gettext")
 
+local Annotations = require("pdslannotations")
 local Api = require("pdslapi")
 local Core = require("pdslcore")
+local News = require("pdslnews")
 
 -- SPEC 6.4: no máximo a cada 30 s, e só se a posição mudou.
 local PUSH_DELAY = 30
@@ -89,8 +91,22 @@ function PDSL:init()
         self.push_scheduled = false
         self:pushPosition(false)
     end
+    self.annotations = Annotations:new(self)
+    self.news = News:new(self)
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+    self.news:start()
+end
+
+function PDSL:onCloseWidget()
+    UIManager:unschedule(self.push_task)
+    if self.annotations then UIManager:unschedule(self.annotations.scan_task) end
+    if self.news then self.news:stop() end
+end
+
+-- Marcador, destaque ou nota criado, editado ou apagado no KOReader.
+function PDSL:onAnnotationsModified()
+    if self.annotations then self.annotations:onModified() end
 end
 
 function PDSL:onDispatcherRegisterActions()
@@ -117,24 +133,59 @@ function PDSL:menuTable()
             text = _("Abrir catálogo"),
             callback = function() self:onPDSLShowCatalog() end,
         })
+        if Core.hasFeature(self.s.features, "catalog-events") then
+            table.insert(items, {
+                text_func = function()
+                    local n = #(self.s.news or {})
+                    return n > 0 and T(_("Novidades (%1)"), n) or _("Novidades")
+                end,
+                callback = function() self.news:showList() end,
+            })
+        end
         if self.book then
             table.insert(items, {
-                text = _("Sincronizar posição agora"),
+                text = _("Sincronizar posição e anotações agora"),
                 callback = function() self:onPDSLSyncNow() end,
             })
+            if Core.hasFeature(self.s.features, "annotations") then
+                table.insert(items, {
+                    text_func = function()
+                        return T(_("Anotações de outros arquivos (%1)"), #self.annotations:otherAnnotations())
+                    end,
+                    enabled_func = function() return #self.annotations:otherAnnotations() > 0 end,
+                    callback = function() self:showOtherAnnotations() end,
+                })
+            end
         end
         table.insert(items, {
             text_func = function()
                 local count = 0
                 for __ in pairs(self.s.pending) do count = count + 1 end
-                return T(_("Enviar posições pendentes (%1)"), count)
+                for __ in pairs(self.s.ann_pending or {}) do count = count + 1 end
+                return T(_("Enviar pendentes (%1)"), count)
             end,
-            enabled_func = function() return next(self.s.pending) ~= nil end,
+            enabled_func = function()
+                return next(self.s.pending) ~= nil or next(self.s.ann_pending or {}) ~= nil
+            end,
             callback = function()
-                NetworkMgr:runWhenOnline(function() self:flushPending(true) end)
+                NetworkMgr:runWhenOnline(function()
+                    self:flushPending(true)
+                    local sent, failed = self.annotations:flushAll()
+                    if sent + failed > 0 then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Anotações: %1 enviada(s), %2 com erro."), sent, failed), timeout = 3,
+                        })
+                    end
+                end)
             end,
-            separator = true,
         })
+        if Core.hasFeature(self.s.features, "catalog-events") then
+            table.insert(items, {
+                text = _("Avisos de novidades"),
+                sub_item_table = self.news:prefsMenu(),
+            })
+        end
+        items[#items].separator = true
         table.insert(items, {
             text = T(_("Conectado: %1 em %2"), self.s.username or "?", self:serverName()),
             enabled = false,
@@ -160,6 +211,38 @@ function PDSL:menuTable()
 end
 
 -- ------------------------------------------------------------------ Login (SPEC 2 e 3)
+
+--- Guarda o que a descoberta informa e avisa sobre versão mais nova (SPEC 2.1).
+function PDSL:applyDiscovery(disc)
+    self.s.server_name = disc.name
+    self.s.features = disc.features
+    self.s.search_info = disc.search
+    self.s.limits = disc.limits
+    self.s.pdsl_version = disc.pdsl
+    self.s.discovered_at = os.time()
+    if disc.api and disc.api ~= self.s.api and self.s.token then
+        -- O servidor mudou de endereço público: segue o novo.
+        self.s.api = disc.api
+    end
+    local status = Core.versionStatus(disc.pdsl)
+    if status ~= "ok" and self.s.version_warned ~= disc.pdsl then
+        self.s.version_warned = disc.pdsl
+        UIManager:show(InfoMessage:new{
+            text = status == "newer"
+                and T(_("O servidor usa o PDSL %1, mais novo que este plugin (até %2). Pode ser que algo não funcione até você atualizar o plugin."), disc.pdsl, Core.KNOWN_MAJOR .. "." .. Core.KNOWN_MINOR)
+                or T(_("O servidor usa o PDSL %1, que este plugin não conhece."), tostring(disc.pdsl)),
+        })
+    end
+    self:save()
+end
+
+--- Relê /.well-known/pdsl no máximo uma vez por dia (SPEC 2.1).
+function PDSL:refreshDiscovery(force)
+    if not self:isLoggedIn() or not self.s.address then return end
+    if not force and self.s.discovered_at and os.time() - self.s.discovered_at < 24 * 3600 then return end
+    local ok, disc = Api.discover(self.s.address)
+    if ok then self:applyDiscovery(disc) end
+end
 
 function PDSL:deviceName()
     local model = Device.model or (Device.isKindle and Device:isKindle() and "Kindle") or "e-reader"
@@ -227,11 +310,15 @@ function PDSL:doLogin(address, username, password, touchmenu)
         self.s.pending = {}
         self.s.positions = {}
         self.s.last_sync = nil
+        self.s.ann = {}
+        self.s.ann_pending = {}
+        self.s.ann_other = {}
+        self.s.changes_until = nil
+        self.s.news = {}
     end
     self.s.address = address
     self.s.api = disc.api
-    self.s.server_name = disc.name
-    self.s.features = disc.features
+    self:applyDiscovery(disc)
     self.s.username = username
     self.s.token = res.token
     self.s.device_id = res.deviceId
@@ -269,13 +356,16 @@ end
 
 -- ------------------------------------------------------------------ Catálogo e download
 
-function PDSL:onPDSLShowCatalog()
+--- Abre o catálogo. `after_open(browser)` roda depois que ele aparece.
+function PDSL:onPDSLShowCatalog(after_open)
     if not self:isLoggedIn() then
         self:showLogin()
         return true
     end
     NetworkMgr:runWhenOnline(function()
+        self:refreshDiscovery(false)
         local PDSLBrowser = require("pdslbrowser")
+        if self.browser then UIManager:close(self.browser) end
         self.browser = PDSLBrowser:new{
             plugin = self,
             close_callback = function()
@@ -284,6 +374,12 @@ function PDSL:onPDSLShowCatalog()
             end,
         }
         UIManager:show(self.browser)
+        if type(after_open) == "function" then
+            UIManager:nextTick(function() after_open(self.browser) end)
+        else
+            -- Aproveita a conexão para ver se há novidades (SPEC 8.7).
+            UIManager:scheduleIn(1, function() self.news:poll(false) end)
+        end
     end)
     return true
 end
@@ -430,6 +526,8 @@ function PDSL:onReaderReady()
     UIManager:nextTick(function()
         pcall(self.pullPosition, self, false)
         self.settled = true
+        local ok, err = pcall(self.annotations.sync, self.annotations, true)
+        if not ok then logger.warn("PDSL: falha ao sincronizar anotações", err) end
     end)
 end
 
@@ -502,7 +600,12 @@ function PDSL:currentLocator()
     end
 
     local xp = self.ui.rolling:getLastProgress() or doc:getXPointer()
-    local progression = self.ui.rolling:getLastPercent() or 0
+    return self:epubLocatorAt(xp, self.ui.rolling:getLastPercent())
+end
+
+--- Localizador epub de um xpointer qualquer (posição atual, marcador, destaque).
+function PDSL:epubLocatorAt(xp, progression)
+    local doc = self.ui.document
     local n = Core.fragmentIndex(xp)
     local spine = self:getSpine()
     local href = n and spine[n]
@@ -515,8 +618,26 @@ function PDSL:currentLocator()
     local ok, y = pcall(doc.getPosFromXPointer, doc, xp)
     if y0 and ok and type(y) == "number" then
         chapter = (y - y0) / (y1 - y0)
+        if not progression and doc.info.doc_height and doc.info.doc_height > 0 then
+            progression = y / doc.info.doc_height
+        end
     end
-    return Core.epubLocator(progression, href, chapter)
+    return Core.epubLocator(progression or 0, href, chapter)
+end
+
+--- Xpointer no ponto `chapter_progression` do capítulo `href`, sem mudar a página.
+function PDSL:xpointerAt(href, chapter_progression)
+    local doc = self.ui.document
+    local idx = Core.spineIndexOf(self:getSpine(), href)
+    local y0, y1
+    if idx then y0, y1 = self:fragmentRange(idx) end
+    if not y0 then return nil end
+    local y = y0 + Core.clamp01(chapter_progression or 0) * (y1 - y0)
+    local saved = doc:getCurrentPos()
+    doc:gotoPos(math.floor(y))
+    local xp = doc:getXPointer()
+    doc:gotoPos(saved)
+    return xp
 end
 
 function PDSL:onPageUpdate()
@@ -536,6 +657,7 @@ function PDSL:onCloseDocument()
     UIManager:unschedule(self.push_task)
     self.push_scheduled = false
     self:pushPosition(false)
+    self.annotations:onClose()
     self.book = nil
 end
 
@@ -543,6 +665,7 @@ function PDSL:onSuspend()
     UIManager:unschedule(self.push_task)
     self.push_scheduled = false
     self:pushPosition(false)
+    self.annotations:onClose()
 end
 
 function PDSL:onResume()
@@ -555,8 +678,14 @@ end
 function PDSL:onNetworkConnected()
     if not self:isLoggedIn() then return end
     UIManager:nextTick(function()
+        self:refreshDiscovery(false)
         self:flushPending(false)
-        if self.book then self:pullPosition(false) end
+        pcall(self.annotations.flushAll, self.annotations)
+        if self.book then
+            self:pullPosition(false)
+            pcall(self.annotations.sync, self.annotations, true)
+        end
+        self.news:poll(false)
     end)
 end
 
@@ -568,6 +697,8 @@ function PDSL:onPDSLSyncNow()
     NetworkMgr:runWhenOnline(function()
         if self.dirty then self:pushPosition(true) end
         self:pullPosition(true)
+        local ok, err = pcall(self.annotations.sync, self.annotations, true)
+        if not ok then logger.warn("PDSL: falha ao sincronizar anotações", err) end
     end)
     return true
 end
@@ -664,6 +795,85 @@ function PDSL:flushPending(interactive)
     end
 end
 
+--- SPEC 4.9: ao terminar um volume de uma série, oferecer o próximo.
+function PDSL:offerNextVolume(pub, file)
+    local sid = pub.series and pub.series.id
+    if not sid or not Core.hasFeature(self.s.features, "series") or not NetworkMgr:isOnline() then return end
+    local ok, vols = self:api():seriesVolumes(sid)
+    if not ok then return end
+    local nxt = Core.nextVolume(Core.sortVolumes(vols), pub.id)
+    if not nxt then return end
+    local label = nxt.title or "?"
+    if nxt.series and nxt.series.position then label = T(_("volume %1"), nxt.series.position) .. " — " .. label end
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Fim deste volume. Abrir o próximo da série (%1)?"), label),
+        ok_text = _("Abrir"),
+        ok_callback = function()
+            NetworkMgr:runWhenOnline(function() self:openPublicationFile(nxt.id, file.mediaType) end)
+        end,
+    })
+    return true
+end
+
+--- Abre (baixando se preciso) um arquivo da publicação, de preferência no formato dado.
+function PDSL:openPublicationFile(pub_id, prefer_media_type, file_id)
+    local ok, pub, status = self:api():publication(pub_id)
+    if not ok then
+        UIManager:show(InfoMessage:new{ text = _("Não foi possível abrir a publicação.") .. "\n\n" .. Api.errorText(pub, status) })
+        return
+    end
+    self:rememberPublication(pub)
+    local chosen
+    for __, f in ipairs(pub.files or {}) do
+        if Core.isSupported(f.mediaType) then
+            if file_id and f.id == file_id then chosen = f break end
+            if not chosen or (f.mediaType == prefer_media_type and chosen.mediaType ~= prefer_media_type)
+                or (f.part and chosen.part and f.mediaType == chosen.mediaType and f.part.index < chosen.part.index) then
+                chosen = f
+            end
+        end
+    end
+    if not chosen then return end
+    local path = self:localPath(chosen.id)
+    if not path then
+        local info = InfoMessage:new{ text = T(_("Baixando %1…"), pub.title or "") }
+        UIManager:show(info)
+        UIManager:forceRePaint()
+        local dok, res, dstatus = self:downloadFile(pub, chosen)
+        UIManager:close(info)
+        if not dok then
+            UIManager:show(InfoMessage:new{ text = _("Falha no download.") .. "\n\n" .. Api.errorText(res, dstatus) })
+            return
+        end
+        path = res
+    end
+    self:openBook(path)
+end
+
+--- Lista as anotações que não estão desenhadas neste arquivo (SPEC 7.7).
+function PDSL:showOtherAnnotations()
+    local list = self.annotations:otherAnnotations()
+    local pub = self:publication()
+    local lines = {}
+    local KIND = { bookmark = _("Marcador"), highlight = _("Destaque"), note = _("Nota") }
+    for __, a in ipairs(list) do
+        local where = ""
+        local f = pub and Core.findFile(pub, a.fileId)
+        if f then where = " · " .. Core.fileLabel(f) end
+        local pct = a.locator and math.floor((a.locator.progression or 0) * 100 + 0.5) or 0
+        local line = string.format("%s · %d%%%s", KIND[a.kind] or a.kind, pct, where)
+        local text = a.locator and a.locator.text and a.locator.text.highlight
+        if text then line = line .. "\n“" .. Core.utf8Cut(text, 300) .. "”" end
+        if a.note then line = line .. "\n" .. _("Nota:") .. " " .. Core.utf8Cut(a.note, 500) end
+        lines[#lines + 1] = line
+    end
+    UIManager:show(require("ui/widget/textviewer"):new{
+        title = _("Anotações de outros arquivos"),
+        text = _("Feitas em outro formato ou num trecho que não foi encontrado neste arquivo. Ficam só nesta lista.") ..
+            "\n\n" .. table.concat(lines, "\n\n"),
+    })
+end
+
 -- ------------------------------------------------------------------ Receber (SPEC 6.5 e 6.7)
 
 function PDSL:pullPosition(interactive)
@@ -752,22 +962,14 @@ function PDSL:applyRemote(progress, interactive)
 end
 
 function PDSL:gotoPlan(plan)
-    local doc = self.ui.document
     if plan.page then
         self.ui:handleEvent(Event:new("GotoPage", plan.page))
         return
     end
     if plan.href then
-        local idx = Core.spineIndexOf(self:getSpine(), plan.href)
-        local y0, y1
-        if idx then y0, y1 = self:fragmentRange(idx) end
-        if y0 then
-            local y = y0 + Core.clamp01(plan.chapterProgression or 0) * (y1 - y0)
-            -- Converte a altura num xpointer e navega por ele, como faz o próprio leitor.
-            local saved = doc:getCurrentPos()
-            doc:gotoPos(math.floor(y))
-            local xp = doc:getXPointer()
-            doc:gotoPos(saved)
+        -- Converte a altura num xpointer e navega por ele, como faz o próprio leitor.
+        local xp = self:xpointerAt(plan.href, plan.chapterProgression)
+        if xp then
             self.ui:handleEvent(Event:new("GotoXPointer", xp))
             return
         end
@@ -781,13 +983,17 @@ function PDSL:onEndOfBook()
     if not self.book then return end
     local pub = self:publication()
     local file = self:openFileObject()
-    if not pub or not file.part then return end
-    local seq = Core.sequenceOf(pub, file)
+    if not pub then return end
     local next_file
-    for i, f in ipairs(seq) do
-        if f.id == file.id then next_file = seq[i + 1] break end
+    if file.part then
+        local seq = Core.sequenceOf(pub, file)
+        for i, f in ipairs(seq) do
+            if f.id == file.id then next_file = seq[i + 1] break end
+        end
     end
-    if not next_file then return end
+    if not next_file then
+        return self:offerNextVolume(pub, file)
+    end
     local path = self:localPath(next_file.id)
     if path then
         UIManager:show(ConfirmBox:new{

@@ -6,8 +6,8 @@ Navegador do catálogo PDSL: feeds, busca, detalhes da publicação e download.
 
 local ButtonDialog = require("ui/widget/buttondialog")
 local InfoMessage = require("ui/widget/infomessage")
-local InputDialog = require("ui/widget/inputdialog")
 local Menu = require("ui/widget/menu")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
 local NetworkMgr = require("ui/network/manager")
 local Notification = require("ui/widget/notification")
 local TextViewer = require("ui/widget/textviewer")
@@ -58,14 +58,15 @@ function PDSLBrowser:showRoot()
 end
 
 --- Abre um feed (navegação + publicações). `replace` não empilha.
-function PDSLBrowser:openFeed(href, title, replace)
+function PDSLBrowser:openFeed(href, title, replace, header_items)
     loading()
     local ok, feed, status = self.plugin:api():feed(href)
     if not ok then
         if status == 401 then return self.plugin:sessionExpired() end
         return self:showError(_("Não foi possível abrir o catálogo."), feed, status)
     end
-    local state = { href = href, title = feed.title or title, items = {}, next = nil }
+    local state = { href = href, title = feed.title or title, items = {}, next = nil, ids = {} }
+    for __, it in ipairs(header_items or {}) do table.insert(state.items, it) end
     if feed.id == "root" or href == "/catalog" then
         -- Atalhos que a SPEC garante (4.1), antes da navegação do servidor.
         table.insert(state.items, self:navItem(_("Continuar lendo"), "/catalog/reading"))
@@ -80,10 +81,17 @@ function PDSLBrowser:openFeed(href, title, replace)
 end
 
 function PDSLBrowser:navItem(title, href)
+    local series_id = href and href:match("^/series/([^/?]+)/publications")
     return {
         text = title,
         mandatory = "›",
-        callback = function() self:openFeed(href, title) end,
+        callback = function()
+            if series_id and Core.hasFeature(self.plugin.s.features, "series") then
+                self:openSeries(series_id, title)
+            else
+                self:openFeed(href, title)
+            end
+        end,
     }
 end
 
@@ -97,8 +105,13 @@ function PDSLBrowser:appendFeed(state, feed)
             table.insert(state.items, self:navItem(nav.title, nav.href))
         end
     end
+    state.ids = state.ids or {}
     for __, pub in ipairs(feed.publications or {}) do
-        table.insert(state.items, self:pubItem(pub))
+        -- Paginação pode repetir itens; descarta pelo id (SPEC 4.2).
+        if not state.ids[pub.id] then
+            state.ids[pub.id] = true
+            table.insert(state.items, self:pubItem(pub))
+        end
     end
     state.next = feed.page and feed.page.next or nil
 end
@@ -106,6 +119,10 @@ end
 function PDSLBrowser:pubItem(pub)
     local title = pub.title or "?"
     if pub.subtitle and pub.subtitle ~= "" then title = title .. " — " .. pub.subtitle end
+    if pub.series and pub.series.position and self.current_series_id
+        and pub.series.id == self.current_series_id then
+        title = "#" .. tostring(pub.series.position) .. " · " .. title
+    end
     local authors = Core.authorsText(pub)
     local text = authors ~= "" and (title .. "\n" .. authors) or title
     return {
@@ -144,6 +161,11 @@ function PDSLBrowser:loadMore()
     loading()
     local ok, feed, status = self.plugin:api():feed(state.next)
     if not ok then
+        if self.plugin.Api.isInvalidCursor(feed, status) then
+            -- Cursor expirou: recomeça da primeira página (SPEC 4.2).
+            if state.filters then return self:search(state.filters, true) end
+            if state.href then return self:openFeed(state.href, state.title, true, state.header) end
+        end
         return self:showError(_("Não foi possível carregar mais itens."), feed, status)
     end
     local before = #state.items
@@ -172,51 +194,166 @@ end
 
 function PDSLBrowser:refreshCurrent()
     if not self.current then return end
-    local href, title = self.current.href, self.current.title
-    self:openFeed(href, title, true)
+    if self.current.filters then return self:search(self.current.filters, true) end
+    self:openFeed(self.current.href, self.current.title, true, self.current.header)
 end
 
--- ------------------------------------------------------------------ Busca
+-- ------------------------------------------------------------------ Busca (SPEC 4.3)
 
-function PDSLBrowser:askSearch()
+local FORMAT_CHOICES = {
+    { label = _("todos"), formats = nil },
+    { label = "EPUB", formats = { Core.EPUB } },
+    { label = "PDF", formats = { Core.PDF } },
+    { label = _("quadrinhos"), formats = { Core.CBZ, Core.CBR } },
+}
+
+function PDSLBrowser:searchInfo()
+    local info = self.plugin.s.search_info or {}
+    local filters, sorts = {}, info.sort or { "title", "added" }
+    for __, f in ipairs(info.filters or { "q", "author", "series", "language", "format" }) do filters[f] = true end
+    return filters, sorts
+end
+
+--- Tela de busca com filtros. `st` guarda o que já foi digitado ao trocar opções.
+function PDSLBrowser:askSearch(st)
+    local filters, sorts = self:searchInfo()
+    st = st or self.last_search or { q = "", author = "", language = "", identifier = "", fmt = 1, sort = nil }
+    local fields = {
+        { text = st.q or "", hint = _("Texto: título, autor, série…") },
+    }
+    local keys = { "q" }
+    if filters.author then
+        table.insert(fields, { text = st.author or "", hint = _("Autor (nome exato)") })
+        table.insert(keys, "author")
+    end
+    if filters.language then
+        table.insert(fields, { text = st.language or "", hint = _("Idioma, ex.: pt ou en") })
+        table.insert(keys, "language")
+    end
+    if filters.identifier then
+        table.insert(fields, { text = st.identifier or "", hint = _("Identificador, ex.: isbn:9788573517897") })
+        table.insert(keys, "identifier")
+    end
     local dialog
-    dialog = InputDialog:new{
+    local function collect()
+        local values = dialog:getFields()
+        for i, k in ipairs(keys) do st[k] = values[i] end
+        return st
+    end
+    local function reopen()
+        collect()
+        UIManager:close(dialog)
+        self:askSearch(st)
+    end
+    local sort_label = st.sort and (Core.SORT_LABELS[st.sort] or st.sort) or _("padrão")
+    local option_row = {}
+    if filters.format then
+        table.insert(option_row, {
+            text = T(_("Formato: %1"), FORMAT_CHOICES[st.fmt or 1].label),
+            callback = function()
+                st.fmt = (st.fmt or 1) % #FORMAT_CHOICES + 1
+                reopen()
+            end,
+        })
+    end
+    table.insert(option_row, {
+        text = T(_("Ordem: %1"), sort_label),
+        callback = function()
+            -- Ciclo: padrão -> cada ordenação que o servidor anuncia -> padrão.
+            local idx = 0
+            for i, v in ipairs(sorts) do if v == st.sort then idx = i end end
+            st.sort = sorts[idx + 1]
+            reopen()
+        end,
+    })
+    dialog = MultiInputDialog:new{
         title = _("Buscar na biblioteca"),
-        input_hint = _("título, autor ou série"),
-        buttons = {{
+        fields = fields,
+        buttons = {
+            option_row,
             {
-                text = _("Cancelar"),
-                id = "close",
-                callback = function() UIManager:close(dialog) end,
+                {
+                    text = _("Limpar"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self.last_search = nil
+                        self:askSearch()
+                    end,
+                },
+                {
+                    text = _("Cancelar"),
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = _("Buscar"),
+                    is_enter_default = true,
+                    callback = function()
+                        collect()
+                        UIManager:close(dialog)
+                        self.last_search = st
+                        local f = {
+                            q = st.q,
+                            authors = st.author ~= "" and { st.author } or nil,
+                            languages = Core.splitList(st.language),
+                            identifiers = Core.splitList(st.identifier),
+                            formats = FORMAT_CHOICES[st.fmt or 1].formats,
+                            sort = st.sort,
+                        }
+                        NetworkMgr:runWhenOnline(function() self:search(f) end)
+                    end,
+                },
             },
-            {
-                text = _("Buscar"),
-                is_enter_default = true,
-                callback = function()
-                    local q = dialog:getInputText()
-                    UIManager:close(dialog)
-                    if q and q:match("%S") then
-                        NetworkMgr:runWhenOnline(function() self:search(q) end)
-                    end
-                end,
-            },
-        }},
+        },
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
 end
 
-function PDSLBrowser:search(q)
+--- Busca com filtros (ou texto simples). `replace` não empilha.
+function PDSLBrowser:search(filters, replace)
+    if type(filters) == "string" then filters = { q = filters } end
     loading()
-    local ok, feed, status = self.plugin:api():search(q)
+    local ok, feed, status = self.plugin:api():searchWith(filters)
     if not ok then
         return self:showError(_("A busca falhou."), feed, status)
     end
-    local state = { href = nil, title = T(_("Busca: %1"), q), items = {} }
+    local label = filters.q and filters.q ~= "" and filters.q or _("filtros")
+    local state = { href = nil, filters = filters, title = T(_("Busca: %1"), label), items = {}, ids = {} }
     self:appendFeed(state, feed)
-    if self.current then table.insert(self.stack, self.current) end
+    if not replace and self.current then table.insert(self.stack, self.current) end
     self.current = state
     self:render()
+end
+
+-- ------------------------------------------------------------------ Séries (SPEC 4.9)
+
+function PDSLBrowser:openSeries(series_id, name)
+    loading()
+    local header = {}
+    local ok, series = self.plugin:api():series(series_id)
+    if ok and type(series) == "table" then
+        name = series.name or name
+        local summary = Core.seriesSummary(series)
+        local ids = Core.identifierLines(series.identifiers)
+        if summary ~= "" or #ids > 0 or series.description then
+            table.insert(header, {
+                text = summary ~= "" and summary or _("Sobre a série"),
+                dim = true,
+                mandatory = "ⓘ",
+                callback = function()
+                    local body = {}
+                    if summary ~= "" then body[#body + 1] = summary end
+                    if series.description then body[#body + 1] = (series.description:gsub("<[^>]+>", "")) end
+                    if #ids > 0 then body[#body + 1] = _("Identificadores:") .. "\n" .. table.concat(ids, "\n") end
+                    UIManager:show(TextViewer:new{ title = name, text = table.concat(body, "\n\n") })
+                end,
+            })
+        end
+    end
+    self.current_series_id = series_id
+    self:openFeed("/series/" .. series_id .. "/publications", name, false, header)
+    if self.current then self.current.header = header end
 end
 
 -- ------------------------------------------------------------------ Publicação
@@ -235,9 +372,9 @@ function PDSLBrowser:showPublication(pub_id)
     local authors = Core.authorsText(pub)
     if authors ~= "" then table.insert(lines, authors) end
     if pub.series and pub.series.name then
-        local s = pub.series.name
-        if pub.series.position then s = s .. " #" .. tostring(pub.series.position) end
-        table.insert(lines, s)
+        local sl = pub.series.name
+        if pub.series.position then sl = sl .. " #" .. tostring(pub.series.position) end
+        table.insert(lines, sl)
     end
     if progress and progress.locator then
         table.insert(lines, T(_("Lido: %1%"), math.floor((progress.locator.progression or 0) * 100 + 0.5)))
@@ -307,15 +444,26 @@ function PDSLBrowser:showPublication(pub_id)
     if #files == 0 then
         table.insert(buttons, {{ text = _("Nenhum formato que o KOReader abre"), enabled = false }})
     end
+    if pub.series and pub.series.id and Core.hasFeature(self.plugin.s.features, "series") then
+        table.insert(buttons, {{
+            text = T(_("Ver a série: %1"), pub.series.name or "?"),
+            callback = function()
+                UIManager:close(dialog)
+                self:openSeries(pub.series.id, pub.series.name)
+            end,
+        }})
+    end
+    local id_lines = Core.identifierLines(pub.identifiers)
     table.insert(buttons, {
         {
             text = _("Descrição"),
-            enabled = pub.description ~= nil and pub.description ~= "",
+            enabled = (pub.description ~= nil and pub.description ~= "") or #id_lines > 0,
             callback = function()
-                UIManager:show(TextViewer:new{
-                    title = pub.title,
-                    text = (pub.description or ""):gsub("<[^>]+>", ""),
-                })
+                local body = (pub.description or ""):gsub("<[^>]+>", "")
+                if #id_lines > 0 then
+                    body = body .. (body ~= "" and "\n\n" or "") .. _("Identificadores:") .. "\n" .. table.concat(id_lines, "\n")
+                end
+                UIManager:show(TextViewer:new{ title = pub.title, text = body })
             end,
         },
         {

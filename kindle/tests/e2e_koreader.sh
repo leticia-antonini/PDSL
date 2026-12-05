@@ -27,6 +27,12 @@ file_of() { api "$PDSL_ADDRESS/api/v0/publications/$1" | python3 -c 'import json
 api -X PUT -o /dev/null "$PDSL_ADDRESS/api/v0/progress/$EPUB_ID" -d "{\"fileId\":\"$(file_of "$EPUB_ID")\",\"locator\":{\"type\":\"epub\",\"progression\":0.75,\"href\":\"OEBPS/Text/c2.xhtml\",\"chapterProgression\":0.5},\"readAt\":\"$READ_AT\"}"
 api -X PUT -o /dev/null "$PDSL_ADDRESS/api/v0/progress/$PDF_ID" -d "{\"fileId\":\"$(file_of "$PDF_ID")\",\"locator\":{\"type\":\"page\",\"progression\":0.4,\"page\":4,\"pages\":10},\"readAt\":\"$READ_AT\"}"
 
+# E deixa um destaque e um marcador no EPUB (SPEC 7).
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+EPUB_FILE=$(file_of "$EPUB_ID")
+api -X PUT -o /dev/null "$PDSL_ADDRESS/api/v0/annotations/0193969e-b2b0-7000-8000-000000000001" -d "{\"publicationId\":\"$EPUB_ID\",\"fileId\":\"$EPUB_FILE\",\"kind\":\"highlight\",\"locator\":{\"type\":\"epub\",\"progression\":0.55,\"href\":\"OEBPS/Text/c2.xhtml\",\"chapterProgression\":0.05,\"text\":{\"highlight\":\"Parágrafo 10 do capítulo 2.\"}},\"end\":{\"type\":\"epub\",\"progression\":0.55,\"href\":\"OEBPS/Text/c2.xhtml\",\"chapterProgression\":0.06},\"color\":\"green\",\"note\":\"do celular\",\"createdAt\":\"$NOW\",\"updatedAt\":\"$NOW\"}"
+api -X PUT -o /dev/null "$PDSL_ADDRESS/api/v0/annotations/0193969e-b2b0-7000-8000-000000000002" -d "{\"publicationId\":\"$EPUB_ID\",\"fileId\":\"$EPUB_FILE\",\"kind\":\"bookmark\",\"locator\":{\"type\":\"epub\",\"progression\":0.2,\"href\":\"OEBPS/Text/c1.xhtml\",\"chapterProgression\":0.4},\"createdAt\":\"$NOW\",\"updatedAt\":\"$NOW\"}"
+
 # KOReader com dados próprios, o plugin deste repositório e o patch que conduz o teste.
 export KO_HOME=$WORK/kohome
 mkdir -p "$KO_HOME/plugins" "$KO_HOME/patches" "$KO_HOME/books"

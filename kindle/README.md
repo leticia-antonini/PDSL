@@ -1,6 +1,6 @@
 # Cliente PDSL para Kindle (plugin do KOReader)
 
-Plugin do [KOReader](https://koreader.rocks) que conecta o leitor a um servidor PDSL: navega no catálogo, baixa EPUB, PDF, CBZ e CBR e sincroniza a posição de leitura com os outros aparelhos (SPEC seções 2 a 6).
+Plugin do [KOReader](https://koreader.rocks) que conecta o leitor a um servidor PDSL: navega no catálogo, baixa EPUB, PDF, CBZ e CBR, sincroniza a posição de leitura, os marcadores e os destaques com os outros aparelhos, organiza séries e avisa de livros novos. Implementa a versão 0.2 da SPEC.
 
 ## Por que um plugin do KOReader
 
@@ -30,16 +30,20 @@ Em outros aparelhos, a pasta `plugins/` fica dentro da pasta de dados do KOReade
 No gerenciador de arquivos do KOReader, abra o menu da **lupa** → **Biblioteca PDSL**.
 
 - **Conectar a um servidor PDSL:** endereço (ex.: `192.168.0.10:8080`), usuário e senha. O Kindle aparece na lista de dispositivos do admin como `KOReader (modelo)`.
-- **Abrir catálogo:** *Continuar lendo*, *Adicionados recentemente*, as coleções e listas do servidor, e busca (ícone da lupa no canto). Cada publicação mostra os formatos e, em mangás por capítulo, as partes. Livros já baixados aparecem com ✓.
+- **Abrir catálogo:** *Continuar lendo*, *Adicionados recentemente*, *Séries*, as coleções e listas do servidor, e busca (ícone da lupa no canto). Cada publicação mostra os formatos, a série e o volume, os identificadores (ISBN e outros, em *Descrição*) e, em mangás por capítulo, as partes. Livros já baixados aparecem com ✓.
+- **Busca:** texto livre e, conforme o que o servidor oferece, autor, idioma, identificador (ex.: `isbn:9788573517897`), formato (EPUB, PDF, quadrinhos) e ordem (relevância, título, adicionados, publicação, série). Os resultados chegam em páginas; *Carregar mais…* busca a próxima.
+- **Séries:** a tela da série mostra os volumes em ordem, a situação e a descrição. Na publicação, *Ver a série* leva até ela.
 - Os livros vão para `PDSL/` dentro da pasta inicial do KOReader (no Kindle, `/mnt/us/documents/PDSL`). Dá para trocar em *Pasta de download*.
 
 Depois disso é só ler normalmente:
 
 - **Ao abrir** um livro baixado do servidor, o plugin busca a posição salva. Se outro aparelho leu depois, o livro pula para lá e mostra "Posição sincronizada".
 - **Durante a leitura** a posição sobe no máximo a cada 30 segundos, e também ao fechar o livro e ao pôr o Kindle para dormir.
-- **Sem Wi-Fi**, a posição fica guardada e é enviada quando a rede voltar. Dá para forçar em *Enviar posições pendentes*.
-- Dentro do livro, **Biblioteca PDSL → Sincronizar posição agora** envia e busca na hora. Também dá para ligar a um gesto (*Sincronizar posição*).
-- Em publicações divididas em partes, ao chegar ao fim de uma parte o plugin oferece abrir ou baixar a próxima.
+- **Marcadores, destaques e notas** feitos no KOReader sobem ao servidor alguns segundos depois de criados, editados ou apagados, e ao fechar o livro. Ao abrir, os de outros aparelhos aparecem no livro, e os apagados em outro aparelho somem daqui.
+- **Sem Wi-Fi**, posição e anotações ficam guardadas e são enviadas quando a rede voltar. Dá para forçar em *Enviar pendentes*.
+- Dentro do livro, **Biblioteca PDSL → Sincronizar posição e anotações agora** envia e busca na hora. Também dá para ligar a um gesto (*Sincronizar posição*).
+- Em publicações divididas em partes, ao chegar ao fim de uma parte o plugin oferece abrir ou baixar a próxima. No fim de um volume de série, oferece o próximo volume.
+- **Novidades:** com o Wi-Fi ligado, o plugin pergunta ao servidor o que mudou no catálogo (ao conectar, ao abrir o catálogo e de hora em hora). Avisa de partes novas de publicações que você está lendo e de volumes novos de séries que você leu, agrupados. Os avisos ficam em *Novidades*; em *Avisos de novidades* dá para ligar ou desligar cada tipo, incluindo outros livros novos (desligado por padrão).
 
 Se o livro for movido de pasta pelo KOReader, o vínculo com o servidor continua, porque ele também fica guardado no `.sdr` do livro.
 
@@ -54,12 +58,28 @@ No EPUB, `DocFragment[n]` é o n-ésimo item do *spine* do OPF. O plugin lê o O
 
 Quando a posição salva é de outro formato, ou de outra parte de um mangá, vale a tabela da SPEC 6.7: localizador exato no mesmo arquivo, oferta para abrir a outra parte, ou só a fração global.
 
+## Como as anotações são traduzidas
+
+| KOReader | PDSL |
+|---|---|
+| marcador (sem estilo) | `kind: bookmark`; com nota, `kind: note` |
+| destaque (`lighten`, `invert`) | `kind: highlight`, `style: highlight` |
+| sublinhado (`underscore`) | `style: underline` |
+| tachado (`strikeout`) | `style: strikeout` |
+| cores `red`, `orange`, `yellow`, `green`, `blue`, `purple` | iguais; `olive` vira `green`, `cyan` vira `blue`, `gray` vira `yellow`; `pink` volta como `red` |
+
+No EPUB o início e o fim do destaque vão como localizador `epub` (mesmo `href`, SPEC 7.4) com o texto destacado e um pouco de contexto em `text`. Um destaque vindo de outro aparelho é posicionado procurando esse texto no capítulo, perto da fração indicada. Em PDF, CBZ e CBR vão os retângulos (`rects`) em frações da página.
+
+Destaques de outros arquivos da mesma publicação (outro formato ou outra parte) não são desenhados no livro aberto; ficam em *Anotações de outros arquivos*.
+
 ## Limitações conhecidas
 
 - **Jailbreak obrigatório no Kindle.** Sem ele não há como rodar código de terceiros no Kindle e-ink.
 - **Ordem das páginas de CBZ/CBR.** O KOReader ordena as imagens pelo MuPDF, não pela regra da SPEC 5.1. Na maioria dos arquivos as duas dão o mesmo resultado. Se o total de páginas não bater com o do servidor, o plugin usa só a fração (`progression`) para não pular para a página errada.
 - **CFI e trecho de texto** (`cfi`, `text`) não são enviados nem lidos. A SPEC trata os dois como opcionais, e o app Android também usa `href` + `chapterProgression`.
-- **Notificações em tempo real** (WebSocket, SPEC 6.8) não são usadas. No e-ink o Wi-Fi vive desligado para poupar bateria, então o plugin busca a posição ao abrir o livro e ao acordar o aparelho.
+- **Sem WebSocket.** O KOReader não tem cliente WebSocket e no e-ink o Wi-Fi vive desligado para poupar bateria. Por isso posição e anotações são buscadas ao abrir o livro e ao acordar o aparelho, e as novidades do catálogo por consulta a `/catalog/changes` (SPEC 8.7, aparelhos sem conexão contínua). Os avisos aparecem dentro do KOReader, não na tela de bloqueio do Kindle.
+- **Destaque que cruza capítulos** é cortado no fim do capítulo onde começa, porque a SPEC pede o mesmo `href` no início e no fim.
+- Se o texto de um destaque vindo de outro aparelho não for achado no capítulo (arquivo diferente, por exemplo), ele não é desenhado e aparece em *Anotações de outros arquivos*.
 - A conexão é testada pelo KOReader resolvendo um nome na internet. Um servidor só de rede local funciona, mas a rede precisa ter acesso à internet para o KOReader considerar que está online.
 
 ## Desenvolvimento
@@ -70,11 +90,15 @@ pdsl.koplugin/
   main.lua         menu, login, ganchos do leitor e sincronização
   pdslbrowser.lua  telas do catálogo e da publicação
   pdslapi.lua      cliente HTTP do PDSL
-  pdslcore.lua     regras puras: datas, localizadores, partes, OPF
+  pdslannotations.lua  sincronização de marcadores e destaques
+  pdslnews.lua     novidades do catálogo e avisos
+  pdslcore.lua     regras puras: datas, localizadores, partes, OPF, busca, séries, cores, avisos
 tests/
   core_test.lua         testes de pdslcore (sem rede)
   api_test.lua          pdslapi contra o servidor de referência
-  run_integration.sh    sobe o servidor, importa exemplos e roda api_test.lua
+  kostubs.lua           imitações dos módulos do KOReader para rodar o plugin fora dele
+  plugin_test.lua       o plugin inteiro (login, abrir livro, anotações, novidades) contra o servidor
+  run_integration.sh    sobe o servidor, importa exemplos e roda api_test.lua e plugin_test.lua
   e2e_koreader.sh       roda o plugin dentro do KOReader para Linux, sem tela
 ```
 

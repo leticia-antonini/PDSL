@@ -173,4 +173,133 @@ t.test("resolveHref junta api e caminho relativo", function()
     t.eq(Core.resolveHref("http://x/api/v0", "https://cdn/f"), "https://cdn/f")
 end)
 
+t.test("versão e capacidades (SPEC 2.1)", function()
+    t.eq(Core.versionStatus("0.2"), "ok")
+    t.eq(Core.versionStatus("0.1"), "ok")
+    t.eq(Core.versionStatus("0.3"), "newer")
+    t.eq(Core.versionStatus("1.0"), "incompatible")
+    t.ok(Core.hasFeature({ "search", "annotations" }, "annotations"))
+    t.ok(not Core.hasFeature(nil, "series"))
+end)
+
+t.test("query de busca com filtros repetidos e acentos", function()
+    local qs = Core.queryString(Core.searchParams{
+        q = "São Paulo", formats = { Core.CBZ, Core.CBR }, languages = { "pt" },
+        identifiers = { "isbn:9788573517897" }, sort = "series", authors = {},
+    })
+    t.eq(qs, "q=S%C3%A3o%20Paulo&language=pt&format=application%2Fvnd.comicbook%2Bzip"
+        .. "&format=application%2Fvnd.comicbook-rar&identifier=isbn%3A9788573517897&sort=series")
+    t.eq(Core.queryString(Core.searchParams{ q = "  " }), "")
+    local l = Core.splitList("pt, en;es")
+    t.eq(#l, 3); t.eq(l[3], "es")
+end)
+
+t.test("séries: resumo, ordem dos volumes e próximo volume", function()
+    t.eq(Core.seriesSummary{ status = "ongoing", publicationCount = 41, totalVolumes = 42 }, "em andamento · 41 de 42 volumes")
+    t.eq(Core.seriesSummary{ publicationCount = 1 }, "1 volume")
+    local vols = Core.sortVolumes{
+        { id = "c", title = "Sem número" },
+        { id = "b", title = "B", series = { position = 10 } },
+        { id = "a", title = "A", series = { position = 2 } },
+        { id = "d", title = "D", series = { position = 10.5 } },
+    }
+    t.eq(vols[1].id, "a"); t.eq(vols[2].id, "b"); t.eq(vols[3].id, "d"); t.eq(vols[4].id, "c")
+    t.eq(Core.nextVolume(vols, "b").id, "d")
+    t.eq(Core.nextVolume(vols, "c"), nil)
+end)
+
+t.test("identificadores viram linhas com link; esquema desconhecido some", function()
+    local lines = Core.identifierLines{
+        { scheme = "isbn", value = "9788573517897" },
+        { scheme = "anilist", value = "30002" },
+        { scheme = "x-calibre", value = "12" },
+    }
+    t.eq(#lines, 2)
+    t.eq(lines[1], "ISBN: 9788573517897")
+    t.eq(lines[2], "AniList: 30002\n  https://anilist.co/manga/30002")
+end)
+
+t.test("uuid v7 válido para o servidor", function()
+    local seq = { 1, 2, 3 }
+    local i = 0
+    local id = Core.uuid7(1733398803120, function(a, b) i = i + 1; return a + (seq[(i % 3) + 1] % (b - a + 1)) end)
+    t.ok(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-7%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), id)
+    t.eq(id:sub(1, 13), "0193969e-b2b0")
+    t.ok(Core.uuid7() ~= Core.uuid7())
+end)
+
+t.test("datas locais do KOReader ida e volta", function()
+    local e = Core.parseLocalDatetime("2026-12-05 11:40:03")
+    t.eq(Core.formatLocalDatetime(e), "2026-12-05 11:40:03")
+    t.eq(Core.parseLocalDatetime("x"), nil)
+end)
+
+t.test("cores e estilos entre KOReader e PDSL", function()
+    t.eq(Core.colorToPdsl("red"), "pink"); t.eq(Core.colorToPdsl("cyan"), "blue"); t.eq(Core.colorToPdsl(nil), nil)
+    t.eq(Core.colorFromPdsl("pink"), "red"); t.eq(Core.colorFromPdsl("cor-nova"), "yellow")
+    t.eq(Core.drawerToStyle("underscore"), "underline"); t.eq(Core.drawerToStyle("invert"), "highlight")
+    t.eq(Core.styleToDrawer("strikeout"), "strikeout"); t.eq(Core.styleToDrawer("outro"), "lighten")
+end)
+
+t.test("regiões de destaque normalizadas ficam entre 0 e 1", function()
+    local r = Core.normalizeRects({ { x = 61.2, y = 237.6, w = 465.12, h = 27.72 }, { x = 600, y = 780, w = 50, h = 30 } }, 612, 792)
+    t.eq(#r, 2)
+    t.eq(r[1].x, 0.1); t.eq(r[1].y, 0.3)
+    t.ok(r[2].x + r[2].w <= 1 and r[2].y + r[2].h <= 1)
+    local back = Core.denormalizeRects({ r[1] }, 612, 792)
+    t.ok(math.abs(back[1].x - 61.2) < 0.1 and math.abs(back[1].w - 465.12) < 0.1)
+    t.eq(#Core.normalizeRects({ { x = 1, y = 1, w = 0, h = 2 } }, 10, 10), 0)
+end)
+
+t.test("corte UTF-8 não quebra caracteres", function()
+    t.eq(Core.utf8Cut("ação", 2), "aç")
+    t.eq(Core.utf8Cut("ação", 2, true), "ão")
+    t.eq(Core.utf8Cut("abc", 5), "abc")
+end)
+
+t.test("tipo e assinatura de anotação do KOReader", function()
+    t.eq(Core.annotationKind{ drawer = "lighten" }, "highlight")
+    t.eq(Core.annotationKind{ page = 3 }, "bookmark")
+    t.eq(Core.annotationKind{ page = 3, note = "x", pdsl_kind = "note" }, "note")
+    t.eq(Core.annotationKind{ page = 3, note = " ", pdsl_kind = "note" }, "bookmark")
+    local a = { drawer = "lighten", pos0 = { page = 2, x = 1, y = 2 }, pos1 = { page = 2, x = 5, y = 2 }, text = "oi" }
+    local sig = Core.annotationSignature(a)
+    a.note = "nova"
+    t.ok(Core.annotationSignature(a) ~= sig)
+end)
+
+t.test("texto de partes novas", function()
+    local function np(i) return { part = { index = i, number = i } } end
+    t.eq(Core.partsText{ np(4) }, "capítulo 4")
+    t.eq(Core.partsText{ np(5), np(4), np(6), np(7) }, "capítulos 4 a 7")
+    t.eq(Core.partsText{ np(4), np(6), np(9) }, "capítulos 4, 6 e 9")
+end)
+
+t.test("avisos seguem a SPEC 8.7", function()
+    local berserk = { id = "p1", title = "Berserk", series = { id = "s1", name = "Berserk", position = 1 } }
+    local changes = {
+        { id = "c1", type = "publication.updated", publication = berserk, fields = { "files" },
+          newParts = { { fileId = "f4", part = { index = 4, number = 4 } } } },
+        { id = "c2", type = "publication.updated", publication = berserk, fields = { "files" },
+          newParts = { { fileId = "f5", part = { index = 5, number = 5 } } } },
+        { id = "c3", type = "publication.added", publication = { id = "p42", title = "Berserk 42", series = { id = "s1", name = "Berserk", position = 42 } } },
+        { id = "c4", type = "publication.added", publication = { id = "p9", title = "Outro livro" } },
+        { id = "c5", type = "publication.updated", publication = { id = "p2", title = "Não lido" },
+          newParts = { { fileId = "x", part = { index = 2 } } } },
+        { id = "c6", type = "publication.updated", publication = berserk, fields = { "metadata" } },
+        { id = "c7", type = "publication.removed", publicationId = "p1" },
+    }
+    local ctx = { reading = { p1 = true }, series = { s1 = true }, prefs = {} }
+    local notes = Core.notificationsFor(changes, ctx)
+    t.eq(#notes, 2)
+    t.eq(notes[1].text, "Berserk: capítulos 4 a 5 disponíveis")
+    t.eq(notes[1].fileId, "f4")
+    t.eq(notes[2].text, "Novo volume de Berserk: volume 42")
+    ctx.prefs = { others = true, new_parts = false }
+    notes = Core.notificationsFor(changes, ctx)
+    t.eq(#notes, 2)
+    t.eq(notes[1].text, "Novo volume de Berserk: volume 42")
+    t.eq(notes[2].text, "Novo livro: Outro livro")
+end)
+
 t.done()
