@@ -14,17 +14,25 @@ import kotlin.concurrent.withLock
  */
 class Db(file: File) {
     private val lock = ReentrantLock()
+    private val file: File = file
     private val conn: Connection
+
+    /** Schema version found when the server started (0 = new database). */
+    var previousVersion = 0
+        private set
 
     init {
         file.absoluteFile.parentFile?.mkdirs()
-        conn = DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}")
-        conn.createStatement().use {
+        conn = open()
+        migrate()
+    }
+
+    private fun open(): Connection = DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").also { c ->
+        c.createStatement().use {
             it.execute("PRAGMA journal_mode=WAL")
             it.execute("PRAGMA foreign_keys=ON")
             it.execute("PRAGMA busy_timeout=5000")
         }
-        migrate()
     }
 
     fun <T> tx(block: Connection.() -> T): T = lock.withLock {
@@ -48,6 +56,7 @@ class Db(file: File) {
             st.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
         }
         val current = query("SELECT version FROM schema_version") { it.getInt(1) }.firstOrNull() ?: 0
+        previousVersion = current
         val steps = MIGRATIONS.drop(current)
         steps.forEach { sql -> createStatement().use { st -> sql.split(";").filter { it.isNotBlank() }.forEach(st::execute) } }
         if (current == 0) update("INSERT INTO schema_version (version) VALUES (?)", MIGRATIONS.size)
@@ -55,7 +64,7 @@ class Db(file: File) {
     }
 
     companion object {
-        private val MIGRATIONS = listOf(
+        internal val MIGRATIONS = listOf(
             """
             CREATE TABLE users (
                 id TEXT PRIMARY KEY,
@@ -163,6 +172,59 @@ class Db(file: File) {
                 publication_id TEXT NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
                 imported_at INTEGER NOT NULL
             )
+            """.trimIndent(),
+            // ---- 0.2: series, sort/search keys, annotations, catalog changes
+            """
+            CREATE TABLE series (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                name_fold TEXT NOT NULL,
+                name_sort TEXT NOT NULL,
+                description TEXT,
+                authors_json TEXT NOT NULL DEFAULT '[]',
+                language TEXT,
+                status TEXT,
+                total_volumes INTEGER,
+                identifiers_json TEXT NOT NULL DEFAULT '[]',
+                custom_cover INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX series_name ON series(name_sort, id);
+            ALTER TABLE publications ADD COLUMN series_id TEXT REFERENCES series(id) ON DELETE SET NULL;
+            ALTER TABLE publications ADD COLUMN title_sort TEXT NOT NULL DEFAULT '';
+            ALTER TABLE publications ADD COLUMN search_fold TEXT NOT NULL DEFAULT '';
+            ALTER TABLE publications ADD COLUMN authors_fold TEXT NOT NULL DEFAULT '';
+            CREATE INDEX publications_series ON publications(series_id);
+            CREATE TABLE annotations (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                publication_id TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                progression REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, id)
+            );
+            CREATE INDEX annotations_received ON annotations(user_id, received_at, id);
+            CREATE INDEX annotations_publication ON annotations(user_id, publication_id);
+            CREATE TABLE catalog_changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                at INTEGER NOT NULL,
+                first_at INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                publication_id TEXT NOT NULL,
+                publication_json TEXT,
+                fields_json TEXT NOT NULL DEFAULT '[]',
+                new_parts_json TEXT NOT NULL DEFAULT '[]',
+                sealed INTEGER NOT NULL DEFAULT 0,
+                sent INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX catalog_changes_at ON catalog_changes(at, id)
             """.trimIndent(),
         )
     }

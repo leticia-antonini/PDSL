@@ -15,7 +15,7 @@ import kotlinx.html.*
 
 
 /** Returns the logged-in admin, or redirects to login/setup. */
-private suspend fun ApplicationCall.adminOrRedirect(s: Services): AdminContext? {
+internal suspend fun ApplicationCall.adminOrRedirect(s: Services): AdminContext? {
     if (s.accounts.userCount() == 0) {
         respondRedirect("/admin/setup"); return null
     }
@@ -28,7 +28,7 @@ private suspend fun ApplicationCall.adminOrRedirect(s: Services): AdminContext? 
 }
 
 /** Reads a POST form and checks its CSRF token. Returns null (after responding) when not allowed. */
-private suspend fun ApplicationCall.adminForm(s: Services): Pair<AdminContext, FormData>? {
+internal suspend fun ApplicationCall.adminForm(s: Services): Pair<AdminContext, FormData>? {
     val ctx = adminOrRedirect(s) ?: return null
     val form = readForm(s.config.tmpDir)
     if (form["csrf"] != ctx.session.csrf) {
@@ -39,16 +39,22 @@ private suspend fun ApplicationCall.adminForm(s: Services): Pair<AdminContext, F
     return ctx to form
 }
 
-private fun parseAuthors(text: String?): List<Author> = text.orEmpty().split(';', '\n').map { it.trim() }.filter { it.isNotEmpty() }.map { raw ->
+internal fun parseAuthors(text: String?): List<Author> = text.orEmpty().split(';', '\n').map { it.trim() }.filter { it.isNotEmpty() }.map { raw ->
     val m = Regex("^(.*?)\\s*\\(([^)]+)\\)$").find(raw)
     if (m != null) Author(m.groupValues[1].trim(), m.groupValues[2].trim()) else Author(raw, "author")
 }
 
-private fun formatAuthors(list: List<Author>) = list.joinToString("; ") { a -> if (a.role == null || a.role == "author") a.name else "${a.name} (${a.role})" }
+internal fun formatAuthors(list: List<Author>) = list.joinToString("; ") { a -> if (a.role == null || a.role == "author") a.name else "${a.name} (${a.role})" }
 
-private fun parseIdentifiers(text: String?) = text.orEmpty().lines().map { it.trim() }.filter { ':' in it }.map {
-    Identifier(it.substringBefore(':').trim().lowercase(), it.substringAfter(':').trim())
-}.filter { it.scheme.isNotEmpty() && it.value.isNotEmpty() }
+/** One identifier per line, "scheme:value", normalized and validated (spec 4.10). Throws with all problems found. */
+internal fun parseIdentifiers(text: String?): List<Identifier> {
+    val results = text.orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.map { Identifiers.parse(it) }
+    val errors = results.mapNotNull { it.exceptionOrNull()?.message }
+    if (errors.isNotEmpty()) throw IllegalArgumentException("Identificador inválido: " + errors.joinToString("; "))
+    return results.map { it.getOrThrow() }.distinct()
+}
+
+internal fun formatIdentifiers(list: List<Identifier>) = list.joinToString("\n") { "${it.scheme}:${it.value}" }
 
 /** Chapter lines: "page | number | title" (or "href | number | title" for EPUB). */
 private fun parseChapters(text: String?, epub: Boolean): List<Chapter> = text.orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }.map { line ->
@@ -70,6 +76,7 @@ private fun formatChapters(list: List<Chapter>?) = list.orEmpty().joinToString("
 private val DIRECTIONS = listOf("ltr" to "Esquerda → direita (ltr)", "rtl" to "Direita → esquerda, mangá (rtl)", "ttb" to "Rolagem vertical, webtoon (ttb)")
 
 fun Route.admin(s: Services) = route("/admin") {
+    adminSeries(s)
 
     // ------------------------------------------------------------ setup / login
 
@@ -256,6 +263,7 @@ fun Route.admin(s: Services) = route("/admin") {
         val p = s.library.get(call.parameters["id"]!!) ?: return@get call.respond404()
         val cols = s.library.collections()
         val mine = s.library.collectionIdsOf(p.id)
+        val allSeries = s.library.allSeries()
         call.respondAdmin(p.title, ctx, "pubs") {
             div("row") {
                 a("/admin/publications", classes = "muted") { +"← Publicações" }
@@ -287,8 +295,14 @@ fun Route.admin(s: Services) = route("/admin") {
                         }
                         textField("Autores (separados por ;, papel entre parênteses)", "authors", formatAuthors(p.authors), placeholder = "ex.: Kentaro Miura; Fulano (translator)")
                         div("grid") {
-                            div { textField("Série", "series_name", p.seriesName) }
-                            div { textField("Posição na série", "series_position", formatNumber(p.seriesPosition)) }
+                            div {
+                                selectField(
+                                    "Série", "series_id", p.seriesId ?: "",
+                                    listOf("" to "Sem série") + allSeries.map { it.id to it.name + (it.language?.let { l -> " ($l)" } ?: "") } + listOf("__new__" to "Nova série…"),
+                                )
+                            }
+                            div { textField("Nome da nova série (se escolheu \"Nova série\")", "series_new", null) }
+                            div { textField("Posição na série (volume)", "series_position", formatNumber(p.seriesPosition), placeholder = "ex.: 1 ou 10.5") }
                             div { textField("Idioma (BCP 47)", "language", p.language, placeholder = "ex.: pt-BR") }
                             div { textField("Editora", "publisher", p.publisher) }
                             div { textField("Data de publicação", "published", p.published, placeholder = "ex.: 2005-03-01") }
@@ -299,7 +313,10 @@ fun Route.admin(s: Services) = route("/admin") {
                         }
                         textArea("Descrição", "description", p.description)
                         textField("Assuntos (separados por vírgula)", "subjects", p.subjects.joinToString(", "))
-                        textArea("Identificadores (um por linha, esquema:valor)", "identifiers", p.identifiers.joinToString("\n") { "${it.scheme}:${it.value}" }, rows = 2)
+                        textArea(
+                            "Identificadores (um por linha, esquema:valor)", "identifiers", formatIdentifiers(p.identifiers),
+                            hint = "Esquemas da edição: isbn, asin, doi, openlibrary, google-books, goodreads, comicvine (4000-N). Os da obra (anilist, mangadex…) ficam na série. Próprios: x-…", rows = 2,
+                        )
                         if (cols.isNotEmpty()) {
                             label { +"Coleções" }
                             div("row") {
@@ -376,18 +393,29 @@ fun Route.admin(s: Services) = route("/admin") {
         val (_, f) = call.adminForm(s) ?: return@post
         val id = call.parameters["id"]!!
         val current = s.library.get(id) ?: return@post call.respond404()
+        val identifiers = try {
+            parseIdentifiers(f["identifiers"])
+        } catch (e: IllegalArgumentException) {
+            return@post call.redirectWith("/admin/publications/$id", err = e.message)
+        }
+        val seriesId = when (val sel = f["series_id"].orEmpty()) {
+            "" -> null
+            "__new__" -> f["series_new"]?.trim()?.takeIf { it.isNotEmpty() }?.let { s.library.createSeries(SeriesMeta(it, language = f["language"]?.trim()?.ifEmpty { null })).id }
+                ?: return@post call.redirectWith("/admin/publications/$id", err = "Informe o nome da nova série.")
+            else -> sel.takeIf { s.library.series(it) != null }
+        }
         val meta = PubMeta(
             title = f["title"].orEmpty(),
             subtitle = f["subtitle"],
             authors = parseAuthors(f["authors"]),
-            seriesName = f["series_name"],
+            seriesId = seriesId,
             seriesPosition = f["series_position"]?.replace(',', '.')?.toDoubleOrNull(),
             language = f["language"],
             publisher = f["publisher"],
             published = f["published"],
             description = f["description"],
             subjects = f["subjects"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() },
-            identifiers = parseIdentifiers(f["identifiers"]),
+            identifiers = identifiers,
             readingDirection = f["readingDirection"] ?: current.readingDirection,
             layout = f["layout"] ?: current.layout,
         )
@@ -809,6 +837,6 @@ private fun registrationLabel(mode: String) = when (mode) {
     else -> "fechado"
 }
 
-private suspend fun ApplicationCall.respond404() =
+internal suspend fun ApplicationCall.respond404() =
     respondAdmin("Não encontrado", null, "", HttpStatusCode.NotFound) { p { +"Não encontrado. " ; a("/admin") { +"Voltar" } } }
 

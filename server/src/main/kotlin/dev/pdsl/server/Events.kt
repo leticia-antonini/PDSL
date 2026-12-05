@@ -9,51 +9,70 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.util.concurrent.ConcurrentHashMap
 
-/** Real-time notifications (spec 6.8). Keeps the open WebSocket connections of every user. */
+/** Real-time events (spec 8). Keeps the open WebSocket connections with their active topics. */
 class EventHub {
-    private class Conn(val userId: String, val deviceId: String, val session: WebSocketSession)
+    class Conn(val userId: String, val deviceId: String, val session: WebSocketSession) {
+        @Volatile
+        var topics: Set<String> = DEFAULT_TOPICS
+    }
 
     private val conns = ConcurrentHashMap.newKeySet<Conn>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    fun register(userId: String, deviceId: String, session: WebSocketSession): Any = Conn(userId, deviceId, session).also { conns += it }
+    fun register(userId: String, deviceId: String, session: WebSocketSession): Conn = Conn(userId, deviceId, session).also { conns += it }
 
-    fun unregister(handle: Any) {
-        conns.remove(handle)
+    fun unregister(conn: Conn) {
+        conns.remove(conn)
     }
 
     fun connectionCount() = conns.size
 
-    /** Sends to every connection of [userId] except the device that caused the change. */
-    private fun publish(userId: String, exceptDevice: String, message: JsonObject) {
+    private fun send(targets: List<Conn>, message: JsonObject) {
         val text = message.toString()
-        conns.filter { it.userId == userId && it.deviceId != exceptDevice }.forEach { c ->
-            scope.launch { runCatching { c.session.send(Frame.Text(text)) } }
-        }
+        targets.forEach { c -> scope.launch { runCatching { c.session.send(Frame.Text(text)) } } }
     }
 
+    /** Sends to the user's connections with [topic] active, except the device that caused the change (spec 8.5). */
+    private fun publish(userId: String, exceptDevice: String, topic: String, message: JsonObject) =
+        send(conns.filter { it.userId == userId && it.deviceId != exceptDevice && topic in it.topics }, message)
+
     fun progressUpdated(userId: String, progress: ProgressRec) = publish(
-        userId, progress.deviceId,
+        userId, progress.deviceId, "progress",
         buildJsonObject {
             put("type", "progress.updated")
             put("progress", json.encodeToJsonElement(ProgressDto.serializer(), progress.dto()))
         },
     )
 
-    fun progressDeleted(userId: String, publicationId: String, deviceId: String) = publish(
-        userId, deviceId,
+    fun progressDeleted(userId: String, publicationId: String, deviceId: String, deletedAt: Long) = publish(
+        userId, deviceId, "progress",
         buildJsonObject {
             put("type", "progress.deleted")
             put("publicationId", publicationId)
             put("deviceId", deviceId)
+            put("deletedAt", formatTime(deletedAt))
         },
     )
 
-    /** Closes connections of revoked devices with 4401 (spec 6.8). */
+    fun annotationUpdated(userId: String, rec: AnnotationStore.Rec) = publish(
+        userId, rec.deviceId, "annotations",
+        buildJsonObject {
+            put("type", "annotation.updated")
+            put("annotation", rec.dto())
+        },
+    )
+
+    /** Catalog events go to every connection with the `catalog` topic, of any user (spec 8.5). */
+    fun catalogChange(change: ChangeDto) =
+        send(conns.filter { "catalog" in it.topics }, jsonOmitNulls.encodeToJsonElement(ChangeDto.serializer(), change).jsonObject)
+
+    /** Closes connections of revoked devices with 4401 (spec 8.2). */
     fun closeDevice(deviceId: String) = closeWhere { it.deviceId == deviceId }
 
     fun closeUser(userId: String) = closeWhere { it.userId == userId }
@@ -67,5 +86,14 @@ class EventHub {
 
     companion object {
         const val UNAUTHORIZED: Short = 4401
+        val ALL_TOPICS = listOf("progress", "annotations", "catalog")
+        val DEFAULT_TOPICS = setOf("progress", "annotations")
+
+        fun readyMessage(conn: Conn) = buildJsonObject {
+            put("type", "ready")
+            put("deviceId", conn.deviceId)
+            put("serverTime", formatTime(System.currentTimeMillis()))
+            put("topics", kotlinx.serialization.json.JsonArray(ALL_TOPICS.filter { it in conn.topics }.map { JsonPrimitive(it) }))
+        }
     }
 }

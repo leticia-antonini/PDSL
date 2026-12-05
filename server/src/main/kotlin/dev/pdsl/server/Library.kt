@@ -45,6 +45,7 @@ data class Pub(
     val title: String,
     val subtitle: String?,
     val authors: List<Author>,
+    val seriesId: String?,
     val seriesName: String?,
     val seriesPosition: Double?,
     val language: String?,
@@ -66,7 +67,7 @@ data class Pub(
         title = title,
         subtitle = subtitle,
         authors = authors,
-        series = seriesName?.let { SeriesDto(it, seriesPosition) },
+        series = if (seriesId != null && seriesName != null) SeriesDto(seriesId, seriesName, seriesPosition) else null,
         language = language,
         publisher = publisher,
         published = published,
@@ -82,12 +83,43 @@ data class Pub(
     )
 }
 
+data class SeriesRec(
+    val id: String,
+    val name: String,
+    val description: String?,
+    val authors: List<Author>,
+    val language: String?,
+    val status: String?,
+    val totalVolumes: Int?,
+    val identifiers: List<Identifier>,
+    val customCover: Boolean,
+    val addedAt: Long,
+    val updatedAt: Long,
+    val publicationCount: Int,
+    val hasCover: Boolean,
+) {
+    fun dto() = SeriesFullDto(
+        id = id,
+        name = name,
+        description = description,
+        authors = authors,
+        language = language,
+        status = status,
+        totalVolumes = totalVolumes,
+        publicationCount = publicationCount,
+        identifiers = identifiers,
+        cover = if (hasCover) CoverDto("/series/$id/cover", "/series/$id/cover?size=thumb") else null,
+        addedAt = formatTime(addedAt),
+        updatedAt = formatTime(updatedAt),
+    )
+}
+
 /** Editable metadata of a publication (admin form). */
 data class PubMeta(
     val title: String,
     val subtitle: String? = null,
     val authors: List<Author> = emptyList(),
-    val seriesName: String? = null,
+    val seriesId: String? = null,
     val seriesPosition: Double? = null,
     val language: String? = null,
     val publisher: String? = null,
@@ -99,10 +131,39 @@ data class PubMeta(
     val layout: String = "reflowable",
 )
 
+data class SeriesMeta(
+    val name: String,
+    val description: String? = null,
+    val authors: List<Author> = emptyList(),
+    val language: String? = null,
+    val status: String? = null,
+    val totalVolumes: Int? = null,
+    val identifiers: List<Identifier> = emptyList(),
+)
+
 /** How several uploaded files relate to each other. */
 enum class FileMode { ALTERNATIVES, PARTS }
 
 data class ImportCandidate(val path: String, val isDir: Boolean, val files: List<String>, val importedAs: String?)
+
+/** Search filters (spec 4.3). Repeated values of one filter are OR; different filters are AND. */
+data class SearchQuery(
+    val q: String? = null,
+    val authors: List<String> = emptyList(),
+    val series: List<String> = emptyList(),
+    val seriesIds: List<String> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val formats: List<String> = emptyList(),
+    val identifiers: List<String> = emptyList(),
+    val sort: String? = null,
+)
+
+/** Receives catalog changes (spec 4.11). */
+interface CatalogListener {
+    fun added(pubId: String) {}
+    fun updated(pubId: String, fields: Set<String>, newParts: List<NewPart> = emptyList()) {}
+    fun removed(pubId: String) {}
+}
 
 class Library(private val db: Db, private val config: Config) {
     private val log = LoggerFactory.getLogger(Library::class.java)
@@ -110,6 +171,8 @@ class Library(private val db: Db, private val config: Config) {
     private val identifiersSer = ListSerializer(Identifier.serializer())
     private val stringsSer = ListSerializer(kotlinx.serialization.serializer<String>())
     private val chaptersSer = ListSerializer(Chapter.serializer())
+
+    var listener: CatalogListener = object : CatalogListener {}
 
     init {
         config.libraryDir.mkdirs()
@@ -119,12 +182,16 @@ class Library(private val db: Db, private val config: Config) {
 
     // ------------------------------------------------------------ reading
 
+    private val pubSelect = "p.*, s.name AS s_name"
+    private val pubFrom = "FROM publications p LEFT JOIN series s ON s.id = p.series_id"
+
     private fun pubOf(rs: ResultSet) = Pub(
         id = rs.getString("id"),
         title = rs.getString("title"),
         subtitle = rs.getString("subtitle"),
         authors = json.decodeFromString(authorsSer, rs.getString("authors_json")),
-        seriesName = rs.getString("series_name"),
+        seriesId = rs.getString("series_id"),
+        seriesName = rs.getString("s_name"),
         seriesPosition = rs.doubleOrNull("series_position"),
         language = rs.getString("language"),
         publisher = rs.getString("publisher"),
@@ -166,7 +233,12 @@ class Library(private val db: Db, private val config: Config) {
         return pubs.map { it.copy(files = files[it.id].orEmpty()) }
     }
 
-    fun get(id: String): Pub? = db.tx { withFiles(query("SELECT * FROM publications WHERE id = ?", id, map = ::pubOf)).firstOrNull() }
+    private fun Connection.pageOfPubs(from: String, args: List<Any?>, order: Keyset, req: PageRequest): Page<Pub> {
+        val page = keysetPage(pubSelect, from, args, order, req, map = ::pubOf)
+        return page.copy(items = withFiles(page.items))
+    }
+
+    fun get(id: String): Pub? = db.tx { withFiles(query("SELECT $pubSelect $pubFrom WHERE p.id = ?", id, map = ::pubOf)).firstOrNull() }
 
     fun file(id: String): FileRec? = db.tx { query("SELECT * FROM files WHERE id = ?", id, map = ::fileOf).firstOrNull() }
 
@@ -174,68 +246,297 @@ class Library(private val db: Db, private val config: Config) {
 
     fun count(): Int = db.tx { query("SELECT COUNT(*) FROM publications") { it.getInt(1) }.first() }
 
-    /** Fetches limit + 1 rows so callers can tell whether there is a next page. */
-    fun recent(offset: Int, limit: Int): List<Pub> = db.tx {
-        withFiles(query("SELECT * FROM publications ORDER BY added_at DESC, id LIMIT ? OFFSET ?", limit + 1, offset, map = ::pubOf))
-    }
+    fun recent(req: PageRequest): Page<Pub> = db.tx { pageOfPubs(pubFrom, emptyList(), SORTS.getValue("added"), req) }
 
-    fun reading(userId: String, offset: Int, limit: Int): List<Pub> = db.tx {
-        withFiles(
-            query(
-                "SELECT p.* FROM publications p JOIN progress g ON g.publication_id = p.id WHERE g.user_id = ? ORDER BY g.read_at DESC, p.id LIMIT ? OFFSET ?",
-                userId, limit + 1, offset, map = ::pubOf,
-            ),
+    fun reading(userId: String, req: PageRequest): Page<Pub> = db.tx {
+        pageOfPubs(
+            "$pubFrom JOIN progress g ON g.publication_id = p.id WHERE g.user_id = ?", listOf(userId),
+            Keyset(listOf("g.read_at", "p.id"), desc = true), req,
         )
     }
 
-    fun inCollection(collectionId: String, offset: Int, limit: Int): List<Pub> = db.tx {
-        withFiles(
-            query(
-                """SELECT p.* FROM publications p JOIN publication_collections pc ON pc.publication_id = p.id
-                   WHERE pc.collection_id = ? ORDER BY p.series_name COLLATE NOCASE, p.series_position, p.title COLLATE NOCASE, p.id LIMIT ? OFFSET ?""",
-                collectionId, limit + 1, offset, map = ::pubOf,
-            ),
+    fun inCollection(collectionId: String, req: PageRequest): Page<Pub> = db.tx {
+        pageOfPubs(
+            "$pubFrom JOIN publication_collections pc ON pc.publication_id = p.id WHERE pc.collection_id = ?",
+            listOf(collectionId), SORTS.getValue("series"), req,
         )
     }
 
-    fun search(q: String?, author: String?, series: String?, language: String?, format: String?, offset: Int, limit: Int): List<Pub> {
+    fun inSeries(seriesId: String, req: PageRequest): Page<Pub> = db.tx {
+        pageOfPubs("$pubFrom WHERE p.series_id = ?", listOf(seriesId), SERIES_ORDER, req)
+    }
+
+    /** All volumes of a series in reading order (spec 4.9). */
+    fun volumes(seriesId: String): List<Pub> = inSeries(seriesId, PageRequest(10_000, null, "")).items
+
+    fun search(sq: SearchQuery, req: PageRequest): Page<Pub> {
         val where = ArrayList<String>()
         val args = ArrayList<Any?>()
-        fun like(s: String) = "%" + s.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        q?.trim()?.takeIf { it.isNotEmpty() }?.split(Regex("\\s+"))?.forEach { term ->
-            where += "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR series_name LIKE ? ESCAPE '\\' OR authors_json LIKE ? ESCAPE '\\')"
-            repeat(4) { args += like(term) }
+        val terms = fold(sq.q).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        terms.forEach { where += "p.search_fold LIKE ? ESCAPE '\\'"; args += "%" + likeEscape(it) + "%" }
+        fun anyOf(values: List<String>, clause: (String) -> Pair<String, List<Any?>>) {
+            val v = values.map { it.trim() }.filter { it.isNotEmpty() }
+            if (v.isEmpty()) return
+            val parts = v.map(clause)
+            where += parts.joinToString(" OR ", "(", ")") { it.first }
+            parts.forEach { args.addAll(it.second) }
         }
-        author?.takeIf { it.isNotBlank() }?.let {
-            // Exact author name inside the JSON array.
-            where += "authors_json LIKE ? ESCAPE '\\'"
-            args += like("\"name\":" + json.encodeToString(kotlinx.serialization.serializer<String>(), it.trim()))
+        anyOf(sq.authors) { "p.authors_fold LIKE ? ESCAPE '\\'" to listOf("%\u0001" + likeEscape(fold(it)) + "\u0001%") }
+        anyOf(sq.series) { "s.name_fold = ?" to listOf(fold(it)) }
+        anyOf(sq.seriesIds) { "p.series_id = ?" to listOf(it) }
+        anyOf(sq.languages) { "(lower(p.language) = ? OR lower(p.language) LIKE ? ESCAPE '\\')" to listOf(it.lowercase(), likeEscape(it.lowercase()) + "-%") }
+        anyOf(sq.formats) { "EXISTS (SELECT 1 FROM files f WHERE f.publication_id = p.id AND f.media_type = ?)" to listOf(it) }
+        anyOf(sq.identifiers) { raw ->
+            val id = Identifiers.parse(raw).getOrNull()
+            if (id == null) "0" to emptyList() else {
+                val needle = "%" + likeEscape(json.encodeToString(Identifier.serializer(), id)) + "%"
+                "(p.identifiers_json LIKE ? ESCAPE '\\' OR s.identifiers_json LIKE ? ESCAPE '\\')" to listOf(needle, needle)
+            }
         }
-        series?.takeIf { it.isNotBlank() }?.let { where += "series_name = ? COLLATE NOCASE"; args += it.trim() }
-        language?.takeIf { it.isNotBlank() }?.let { where += "(language = ? COLLATE NOCASE OR language LIKE ?)"; args += it.trim(); args += it.trim() + "-%" }
-        format?.takeIf { it.isNotBlank() }?.let { where += "EXISTS (SELECT 1 FROM files f WHERE f.publication_id = publications.id AND f.media_type = ?)"; args += it.trim() }
-        val order = if (series != null) "series_position, title COLLATE NOCASE" else "title COLLATE NOCASE, series_position"
-        val sql = "SELECT * FROM publications" + (if (where.isEmpty()) "" else " WHERE " + where.joinToString(" AND ")) +
-            " ORDER BY $order, id LIMIT ? OFFSET ?"
-        args += limit + 1
-        args += offset
-        return db.tx { withFiles(query(sql, *args.toTypedArray(), map = ::pubOf)) }
+        val sort = sq.sort?.takeIf { it.isNotEmpty() } ?: if (terms.isNotEmpty()) "relevance" else "title"
+        val (order, orderArgs) = if (sort == "relevance") {
+            if (terms.isEmpty()) SORTS.getValue("title") to emptyList() else {
+                val nq = naturalKey(sq.q)
+                Keyset(
+                    listOf(
+                        "-((p.title_sort = ?) * 8 + (p.title_sort LIKE ? ESCAPE '\\') * 4 + (p.title_sort LIKE ? ESCAPE '\\') * 2 + (COALESCE(s.name_sort, '') LIKE ? ESCAPE '\\'))",
+                        "p.title_sort", "p.id",
+                    ),
+                ) to listOf<Any?>(nq, likeEscape(nq) + "%", "%" + likeEscape(nq) + "%", "%" + likeEscape(nq) + "%")
+            }
+        } else (SORTS[sort] ?: throw IllegalArgumentException(sort)) to emptyList()
+        val from = pubFrom + (if (where.isEmpty()) "" else " WHERE " + where.joinToString(" AND "))
+        // Relevance keys bind arguments in the SELECT, before the WHERE arguments.
+        return db.tx {
+            if (orderArgs.isEmpty()) pageOfPubs(from, args, order, req)
+            else {
+                val page = keysetPageWithKeyArgs(from, args, order, orderArgs, req)
+                page.copy(items = withFiles(page.items))
+            }
+        }
     }
 
-    fun allForAdmin(q: String?): List<Pub> = if (q.isNullOrBlank()) {
-        db.tx { withFiles(query("SELECT * FROM publications ORDER BY added_at DESC", map = ::pubOf)) }
-    } else search(q, null, null, null, null, 0, 10_000)
+    private fun Connection.keysetPageWithKeyArgs(from: String, args: List<Any?>, order: Keyset, keyArgs: List<Any?>, req: PageRequest): Page<Pub> {
+        // keysetPage binds `args` once for the SELECT ... FROM (keys come first in the SQL, so prepend their args),
+        // and once more for COUNT(*), which has no keys.
+        val n = order.keys.size
+        if (req.after != null && req.after.size != n) throw InvalidCursor()
+        val keyCols = order.keys.mapIndexed { i, k -> "$k AS _k$i" }.joinToString(", ")
+        val names = (0 until n).joinToString(", ") { "_k$it" }
+        val where = if (req.after != null) "WHERE ($names) > (${(0 until n).joinToString(", ") { "?" }})" else ""
+        val sql = "SELECT * FROM (SELECT $pubSelect, $keyCols $from) $where ORDER BY ${(0 until n).joinToString(", ") { "_k$it" }} LIMIT ?"
+        val rows = ArrayList<Pair<Pub, List<Any>>>()
+        prepareStatement(sql).use { st ->
+            bind(st, (keyArgs + args + (req.after ?: emptyList()) + (req.size + 1)).toTypedArray())
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    rows += pubOf(rs) to (0 until n).map { i ->
+                        when (val v = rs.getObject("_k$i")) {
+                            is Int -> v.toLong()
+                            null -> ""
+                            else -> v
+                        }
+                    }
+                }
+            }
+        }
+        val total = query("SELECT COUNT(*) $from", *args.toTypedArray()) { it.getInt(1) }.first()
+        val page = rows.take(req.size)
+        return Page(page.map { it.first }, if (rows.size > req.size) page.last().second else null, total)
+    }
+
+    fun allForAdmin(q: String?): List<Pub> =
+        search(SearchQuery(q = q, sort = if (q.isNullOrBlank()) "added" else null), PageRequest(100_000, null, "")).items
 
     /** (name, count) of every author, alphabetically. */
     fun authors(): List<Pair<String, Int>> = db.tx {
         query("SELECT authors_json FROM publications") { json.decodeFromString(authorsSer, it.getString(1)) }
-    }.flatten().groupingBy { it.name }.eachCount().toList().sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.first })
+    }.flatten().groupBy { fold(it.name) }.map { (_, list) -> list.first().name to list.size }
+        .sortedWith(compareBy { naturalKey(it.first) })
 
-    fun series(): List<Pair<String, Int>> = db.tx {
-        query("SELECT series_name, COUNT(*) FROM publications WHERE series_name IS NOT NULL AND series_name <> '' GROUP BY series_name COLLATE NOCASE ORDER BY series_name COLLATE NOCASE") {
-            it.getString(1) to it.getInt(2)
+    // ------------------------------------------------------------ series (spec 4.9)
+
+    private fun seriesOf(rs: ResultSet) = SeriesRec(
+        id = rs.getString("id"),
+        name = rs.getString("name"),
+        description = rs.getString("description"),
+        authors = json.decodeFromString(authorsSer, rs.getString("authors_json")),
+        language = rs.getString("language"),
+        status = rs.getString("status"),
+        totalVolumes = rs.intOrNull("total_volumes"),
+        identifiers = json.decodeFromString(identifiersSer, rs.getString("identifiers_json")),
+        customCover = rs.getInt("custom_cover") == 1,
+        addedAt = rs.getLong("added_at"),
+        updatedAt = rs.getLong("updated_at"),
+        publicationCount = 0,
+        hasCover = rs.getInt("custom_cover") == 1,
+    )
+
+    /** Fills publicationCount and hasCover with one grouped query for the whole list. */
+    private fun Connection.withCounts(list: List<SeriesRec>): List<SeriesRec> {
+        if (list.isEmpty()) return list
+        val counts = query(
+            "SELECT series_id, COUNT(*) AS n, SUM(has_cover) AS c FROM publications WHERE series_id IN (${list.joinToString(",") { "?" }}) GROUP BY series_id",
+            *list.map { it.id }.toTypedArray(),
+        ) { Triple(it.getString(1), it.getInt(2), it.getInt(3)) }.associateBy { it.first }
+        return list.map { s ->
+            val c = counts[s.id]
+            s.copy(publicationCount = c?.second ?: 0, hasCover = s.customCover || (c?.third ?: 0) > 0)
         }
     }
+
+    fun series(id: String): SeriesRec? = db.tx { withCounts(query("SELECT * FROM series WHERE id = ?", id, map = ::seriesOf)).firstOrNull() }
+
+    fun allSeries(): List<SeriesRec> = db.tx { withCounts(query("SELECT * FROM series ORDER BY name_sort, id", map = ::seriesOf)) }
+
+    fun listSeries(q: String?, identifiers: List<String>, languages: List<String>, sort: String?, req: PageRequest): Page<SeriesRec> {
+        val where = ArrayList<String>()
+        val args = ArrayList<Any?>()
+        fold(q).takeIf { it.isNotEmpty() }?.let { where += "s.name_fold LIKE ? ESCAPE '\\'"; args += "%" + likeEscape(it) + "%" }
+        identifiers.mapNotNull { Identifiers.parse(it.trim()).getOrNull() }.let { ids ->
+            if (identifiers.any { it.isNotBlank() }) {
+                if (ids.isEmpty()) where += "0" else {
+                    where += ids.joinToString(" OR ", "(", ")") { "s.identifiers_json LIKE ? ESCAPE '\\'" }
+                    ids.forEach { args += "%" + likeEscape(json.encodeToString(Identifier.serializer(), it)) + "%" }
+                }
+            }
+        }
+        languages.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }?.let { langs ->
+            where += langs.joinToString(" OR ", "(", ")") { "(lower(s.language) = ? OR lower(s.language) LIKE ? ESCAPE '\\')" }
+            langs.forEach { args += it; args += likeEscape(it) + "-%" }
+        }
+        val order = when (sort?.takeIf { it.isNotEmpty() } ?: "name") {
+            "name" -> Keyset(listOf("s.name_sort", "s.id"))
+            "updated" -> Keyset(listOf("s.updated_at", "s.id"), desc = true)
+            else -> throw IllegalArgumentException(sort)
+        }
+        val from = "FROM series s" + (if (where.isEmpty()) "" else " WHERE " + where.joinToString(" AND "))
+        return db.tx {
+            val page = keysetPage("s.*", from, args, order, req, map = ::seriesOf)
+            page.copy(items = withCounts(page.items))
+        }
+    }
+
+    fun createSeries(m: SeriesMeta): SeriesRec {
+        val name = m.name.trim()
+        require(name.isNotEmpty()) { "Informe o nome da série." }
+        val id = newId("ser")
+        val now = nowMs()
+        db.tx {
+            update(
+                "INSERT INTO series (id, name, name_fold, name_sort, added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                id, name, fold(name), naturalKey(name), now, now,
+            )
+        }
+        updateSeries(id, m)
+        return series(id)!!
+    }
+
+    /** Series with this name (and language, when both are known), or a new one. */
+    fun findOrCreateSeries(name: String, language: String?): String {
+        val existing = db.tx {
+            query("SELECT id, language FROM series WHERE name_fold = ? ORDER BY added_at", fold(name)) { it.getString(1) to it.getString(2) }
+        }
+        val match = existing.firstOrNull { (_, lang) -> lang == null || language == null || lang.equals(language, true) }
+        return match?.first ?: createSeries(SeriesMeta(name = name, language = language)).id
+    }
+
+    fun updateSeries(id: String, m: SeriesMeta) {
+        val name = m.name.trim()
+        require(name.isNotEmpty()) { "Informe o nome da série." }
+        val renamed = db.tx {
+            val old = query("SELECT name FROM series WHERE id = ?", id) { it.getString(1) }.firstOrNull()
+            update(
+                """UPDATE series SET name = ?, name_fold = ?, name_sort = ?, description = ?, authors_json = ?, language = ?, status = ?,
+                   total_volumes = ?, identifiers_json = ?, updated_at = ? WHERE id = ?""",
+                name, fold(name), naturalKey(name), m.description.nz(), json.encodeToString(authorsSer, m.authors), m.language.nz(),
+                m.status?.takeIf { it in SERIES_STATUS }, m.totalVolumes?.takeIf { it > 0 },
+                json.encodeToString(identifiersSer, m.identifiers.distinct()), nowMs(), id,
+            )
+            old != null && old != name
+        }
+        if (renamed) {
+            // The series name is part of the volumes' search text and of their metadata.
+            volumes(id).forEach { reindex(it.id); listener.updated(it.id, setOf("metadata")) }
+        }
+    }
+
+    fun deleteSeries(id: String) {
+        val vols = volumes(id)
+        db.tx { update("DELETE FROM series WHERE id = ?", id) }
+        seriesCoverFile(id, false).delete()
+        seriesCoverFile(id, true).delete()
+        vols.forEach { reindex(it.id); listener.updated(it.id, setOf("metadata")) }
+    }
+
+    /** Sets the series and position of a publication (admin). */
+    fun setSeries(pubId: String, seriesId: String?, position: Double?) {
+        val before = get(pubId) ?: return
+        if (before.seriesId == seriesId && before.seriesPosition == position) return
+        db.tx {
+            update("UPDATE publications SET series_id = ?, series_position = ?, updated_at = ? WHERE id = ?", seriesId, position, nowMs(), pubId)
+            listOfNotNull(before.seriesId, seriesId).distinct().forEach { update("UPDATE series SET updated_at = ? WHERE id = ?", nowMs(), it) }
+        }
+        reindex(pubId)
+        listener.updated(pubId, setOf("metadata"))
+    }
+
+    private fun touchSeriesOf(c: Connection, pubId: String) =
+        c.update("UPDATE series SET updated_at = ? WHERE id = (SELECT series_id FROM publications WHERE id = ?)", nowMs(), pubId)
+
+    fun seriesCoverFile(seriesId: String, thumb: Boolean) = File(config.coversDir, if (thumb) "$seriesId-thumb.jpg" else "$seriesId.jpg")
+
+    /** Custom series cover, or the first volume's cover (spec 4.9). */
+    fun seriesCover(seriesId: String, thumb: Boolean): File? {
+        val s = series(seriesId) ?: return null
+        if (s.customCover) return seriesCoverFile(seriesId, thumb).takeIf { it.exists() }
+        return volumes(seriesId).firstOrNull { it.hasCover }?.let { coverFile(it.id, thumb) }?.takeIf { it.exists() }
+    }
+
+    fun setSeriesCover(seriesId: String, bytes: ByteArray) {
+        val img = Media.decode(bytes) ?: throw IllegalArgumentException("Imagem de capa inválida. Use JPEG, PNG ou WebP.")
+        ImageIO.write(scale(img, 1200), "jpg", seriesCoverFile(seriesId, false))
+        ImageIO.write(scale(img, 360), "jpg", seriesCoverFile(seriesId, true))
+        db.tx { update("UPDATE series SET custom_cover = 1, updated_at = ? WHERE id = ?", nowMs(), seriesId) }
+    }
+
+    fun removeSeriesCover(seriesId: String) {
+        seriesCoverFile(seriesId, false).delete()
+        seriesCoverFile(seriesId, true).delete()
+        db.tx { update("UPDATE series SET custom_cover = 0, updated_at = ? WHERE id = ?", nowMs(), seriesId) }
+    }
+
+    // ------------------------------------------------------------ search keys
+
+    /** Recomputes the sort and search columns of a publication. */
+    fun reindex(pubId: String) {
+        val p = get(pubId) ?: return
+        val authorsFold = p.authors.joinToString("\u0001", "\u0001", "\u0001") { fold(it.name) }
+        val search = listOfNotNull(p.title, p.subtitle, p.seriesName, *p.authors.map { it.name }.toTypedArray(), *p.identifiers.map { it.value }.toTypedArray())
+            .joinToString("\u0001") { fold(it) }
+        db.tx {
+            update("UPDATE publications SET title_sort = ?, search_fold = ?, authors_fold = ? WHERE id = ?", naturalKey(p.title), search, authorsFold, pubId)
+        }
+    }
+
+    /** One-time upgrade of a 0.1 database: series objects, normalized identifiers and search keys (spec 15.2). */
+    private fun migrateTo02() {
+        log.info("Atualizando o banco para o PDSL 0.2…")
+        val rows = db.tx {
+            query("SELECT id, series_name, language, identifiers_json FROM publications") {
+                listOf(it.getString(1), it.getString(2), it.getString(3), it.getString(4))
+            }
+        }
+        rows.forEach { (id, seriesName, language, idsJson) ->
+            val ids = Identifiers.lenient(json.decodeFromString(identifiersSer, idsJson!!))
+            val seriesId = seriesName?.trim()?.takeIf { it.isNotEmpty() }?.let { findOrCreateSeries(it, language) }
+            db.tx { update("UPDATE publications SET identifiers_json = ?, series_id = ? WHERE id = ?", json.encodeToString(identifiersSer, ids), seriesId, id) }
+            reindex(id!!)
+        }
+        log.info("Banco atualizado: {} publicações reindexadas.", rows.size)
+    }
+
+    private fun likeEscape(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     // ------------------------------------------------------------ collections
 
@@ -273,34 +574,44 @@ class Library(private val db: Db, private val config: Config) {
         ids.forEach { update("INSERT OR IGNORE INTO publication_collections (publication_id, collection_id) VALUES (?, ?)", pubId, it) }
     }
 
+
     // ------------------------------------------------------------ writing
 
     fun createPublication(meta: PubMeta): String {
         val id = newId("pub")
         val now = nowMs()
-        db.tx {
-            update(
-                """INSERT INTO publications (id, title, added_at, updated_at) VALUES (?, ?, ?, ?)""",
-                id, meta.title, now, now,
-            )
-        }
-        updateMeta(id, meta, touch = false)
+        db.tx { update("INSERT INTO publications (id, title, added_at, updated_at) VALUES (?, ?, ?, ?)", id, meta.title, now, now) }
+        writeMeta(id, meta, touch = false)
+        listener.added(id)
         return id
     }
 
-    fun updateMeta(id: String, m: PubMeta, touch: Boolean = true) = db.tx {
-        update(
-            """UPDATE publications SET title = ?, subtitle = ?, authors_json = ?, series_name = ?, series_position = ?, language = ?,
-               publisher = ?, published = ?, description = ?, subjects_json = ?, identifiers_json = ?, reading_direction = ?, layout = ?
-               ${if (touch) ", updated_at = ?" else ""} WHERE id = ?""",
-            m.title.trim().ifEmpty { "Sem título" }, m.subtitle.nz(),
-            json.encodeToString(authorsSer, m.authors), m.seriesName.nz(), m.seriesPosition, m.language.nz(),
-            m.publisher.nz(), m.published.nz(), m.description.nz(),
-            json.encodeToString(stringsSer, m.subjects), json.encodeToString(identifiersSer, m.identifiers),
-            m.readingDirection.takeIf { it in setOf("ltr", "rtl", "ttb") } ?: "ltr",
-            m.layout.takeIf { it in setOf("reflowable", "fixed") } ?: "reflowable",
-            *(if (touch) arrayOf<Any?>(nowMs(), id) else arrayOf<Any?>(id)),
-        )
+    /** Admin edit of the metadata. Generates a `metadata` catalog change when something changed. */
+    fun updateMeta(id: String, m: PubMeta) {
+        val before = get(id) ?: return
+        writeMeta(id, m, touch = true)
+        val after = get(id) ?: return
+        if (before.copy(updatedAt = 0) != after.copy(updatedAt = 0)) listener.updated(id, setOf("metadata"))
+    }
+
+    private fun writeMeta(id: String, m: PubMeta, touch: Boolean) {
+        val oldSeries = db.tx { query("SELECT series_id FROM publications WHERE id = ?", id) { it.getString(1) }.firstOrNull() }
+        db.tx {
+            update(
+                """UPDATE publications SET title = ?, subtitle = ?, authors_json = ?, series_id = ?, series_position = ?, language = ?,
+                   publisher = ?, published = ?, description = ?, subjects_json = ?, identifiers_json = ?, reading_direction = ?, layout = ?
+                   ${if (touch) ", updated_at = ?" else ""} WHERE id = ?""",
+                m.title.trim().ifEmpty { "Sem título" }, m.subtitle.nz(),
+                json.encodeToString(authorsSer, m.authors), m.seriesId, m.seriesPosition, m.language.nz(),
+                m.publisher.nz(), m.published.nz(), m.description.nz(),
+                json.encodeToString(stringsSer, m.subjects), json.encodeToString(identifiersSer, m.identifiers.distinct()),
+                m.readingDirection.takeIf { it in setOf("ltr", "rtl", "ttb") } ?: "ltr",
+                m.layout.takeIf { it in setOf("reflowable", "fixed") } ?: "reflowable",
+                *(if (touch) arrayOf<Any?>(nowMs(), id) else arrayOf<Any?>(id)),
+            )
+            listOfNotNull(oldSeries, m.seriesId).distinct().forEach { update("UPDATE series SET updated_at = ? WHERE id = ?", nowMs(), it) }
+        }
+        reindex(id)
     }
 
     private fun String?.nz() = this?.trim()?.takeIf { it.isNotEmpty() }
@@ -349,7 +660,9 @@ class Library(private val db: Db, private val config: Config) {
             )
             if (mediaType != MediaTypes.EPUB) update("UPDATE publications SET layout = 'fixed' WHERE id = ?", pubId)
             touch(this, pubId)
+            touchSeriesOf(this, pubId)
         }
+        listener.updated(pubId, setOf("files"), listOfNotNull(rec.partIndex?.let { NewPart(rec.id, rec.mediaType, PartDto(it, rec.partNumber, rec.partTitle)) }))
         if (get(pubId)?.hasCover == false) generateCover(pubId)
         return rec
     }
@@ -370,6 +683,8 @@ class Library(private val db: Db, private val config: Config) {
             update("UPDATE files SET chapters_json = ? WHERE id = ?", chapters?.takeIf { it.isNotEmpty() }?.let { json.encodeToString(chaptersSer, it) }, f.id)
             touch(this, f.publicationId)
         }
+        val after = file(fileId)
+        if (after != f) listener.updated(f.publicationId, setOf("files"))
     }
 
     fun deleteFile(fileId: String) {
@@ -377,17 +692,23 @@ class Library(private val db: Db, private val config: Config) {
         db.tx {
             update("DELETE FROM files WHERE id = ?", fileId)
             touch(this, f.publicationId)
+            touchSeriesOf(this, f.publicationId)
         }
         fileOnDisk(f).delete()
+        listener.updated(f.publicationId, setOf("files"))
     }
 
     fun deletePublication(id: String) {
         val p = get(id) ?: return
-        db.tx { update("DELETE FROM publications WHERE id = ?", id) }
+        db.tx {
+            touchSeriesOf(this, id)
+            update("DELETE FROM publications WHERE id = ?", id)
+        }
         p.files.forEach { fileOnDisk(it).delete() }
         File(config.libraryDir, id).delete()
         coverFile(id, false).delete()
         coverFile(id, true).delete()
+        listener.removed(id)
     }
 
     /**
@@ -417,18 +738,22 @@ class Library(private val db: Db, private val config: Config) {
         }
         val m = analyzed.first().third.meta
         val fallbackTitle = sorted.first().second.substringBeforeLast('.').replace('_', ' ')
+        val pubTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: (if (mode == FileMode.PARTS) m.seriesName else null) ?: m.title ?: fallbackTitle
+        // A whole manga in parts is its own reading sequence: only link it to a series when it is one volume of it.
+        val seriesId = m.seriesName?.trim()?.takeIf { it.isNotEmpty() && (mode == FileMode.ALTERNATIVES || it != pubTitle) }
+            ?.let { findOrCreateSeries(it, m.language) }
         val meta = PubMeta(
-            title = title?.trim()?.takeIf { it.isNotEmpty() } ?: (if (mode == FileMode.PARTS) m.seriesName else null) ?: m.title ?: fallbackTitle,
+            title = pubTitle,
             subtitle = m.subtitle,
             authors = m.authors,
-            seriesName = m.seriesName,
+            seriesId = seriesId,
             seriesPosition = if (mode == FileMode.PARTS) null else m.seriesPosition,
             language = m.language,
             publisher = m.publisher,
             published = m.published,
             description = m.description,
             subjects = m.subjects,
-            identifiers = m.identifiers,
+            identifiers = Identifiers.lenient(m.identifiers),
             readingDirection = readingDirection?.takeIf { it in setOf("ltr", "rtl", "ttb") } ?: m.readingDirection ?: "ltr",
             layout = if (analyzed.all { it.third.mediaType == MediaTypes.EPUB }) (m.layout ?: "reflowable") else "fixed",
         )
@@ -479,7 +804,11 @@ class Library(private val db: Db, private val config: Config) {
     private fun saveCover(pubId: String, img: BufferedImage, custom: Boolean) {
         ImageIO.write(scale(img, 1200), "jpg", coverFile(pubId, false))
         ImageIO.write(scale(img, 360), "jpg", coverFile(pubId, true))
-        db.tx { update("UPDATE publications SET has_cover = 1, custom_cover = ?, updated_at = ? WHERE id = ?", custom, nowMs(), pubId) }
+        db.tx {
+            update("UPDATE publications SET has_cover = 1, custom_cover = ?, updated_at = ? WHERE id = ?", custom, nowMs(), pubId)
+            touchSeriesOf(this, pubId)
+        }
+        listener.updated(pubId, setOf("cover"))
     }
 
     private fun scale(src: BufferedImage, maxHeight: Int): BufferedImage {
@@ -534,5 +863,27 @@ class Library(private val db: Db, private val config: Config) {
         db.tx { update("INSERT OR REPLACE INTO imports (source, publication_id, imported_at) VALUES (?, ?, ?)", name, pubId, nowMs()) }
         log.info("Importado '{}' como {}", name, pubId)
         return pubId
+    }
+
+    init {
+        // Last in the class: the migration uses properties that must be initialized first.
+        if (db.previousVersion == 1) migrateTo02()
+    }
+
+    companion object {
+        val SERIES_STATUS = listOf("ongoing", "completed", "hiatus", "cancelled")
+
+        /** Publication orders (spec 4.3), each ending with the id so the order is total. */
+        val SORTS = mapOf(
+            "title" to Keyset(listOf("p.title_sort", "p.id")),
+            "added" to Keyset(listOf("p.added_at", "p.id"), desc = true),
+            "published" to Keyset(listOf("COALESCE(p.published, '')", "p.id"), desc = true),
+            "series" to Keyset(
+                listOf("(p.series_id IS NULL)", "COALESCE(s.name_sort, '')", "COALESCE(s.id, '')", "COALESCE(p.series_position, 1e18)", "p.title_sort", "p.id"),
+            ),
+        )
+
+        /** Volumes of a series (spec 4.9): position, no position last, then natural title, addedAt and id. */
+        val SERIES_ORDER = Keyset(listOf("(p.series_position IS NULL)", "COALESCE(p.series_position, 0)", "p.title_sort", "p.added_at", "p.id"))
     }
 }

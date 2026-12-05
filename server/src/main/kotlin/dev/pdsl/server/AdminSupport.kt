@@ -133,6 +133,7 @@ fun HTML.adminPage(title: String, ctx: AdminContext?, active: String, ok: String
                         link("/admin", "Início", "home")
                         link("/admin/publications", "Publicações", "pubs")
                         link("/admin/import", "Importar", "import")
+                        link("/admin/series", "Séries", "series")
                         link("/admin/collections", "Coleções", "cols")
                         link("/admin/users", "Usuários", "users")
                         link("/admin/invites", "Convites", "invites")

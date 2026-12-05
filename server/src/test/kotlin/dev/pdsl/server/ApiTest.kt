@@ -72,7 +72,7 @@ class ApiTest {
     @Test
     fun discoveryAndAuth() = app {
         val d = client.get("/.well-known/pdsl").obj()
-        assertEquals("0.1", d.str("pdsl"))
+        assertEquals("0.2", d.str("pdsl"))
         assertEquals("http://localhost/api/v0", d.str("api"))
         assertEquals("invite", d["auth"]!!.jsonObject.str("registration"))
 

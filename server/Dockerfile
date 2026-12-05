@@ -17,7 +17,8 @@ RUN apt-get update \
     && mkdir -p /data /import && chown 1000:1000 /data
 COPY --from=build /src/build/install/pdsl-server /opt/pdsl
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-ENV PDSL_PORT=8080 \
+ENV LANG=C.UTF-8 \
+    PDSL_PORT=8080 \
     PDSL_DATA_DIR=/data \
     PDSL_IMPORT_DIR=/import \
     JAVA_OPTS="-Djava.awt.headless=true -XX:MaxRAMPercentage=75"

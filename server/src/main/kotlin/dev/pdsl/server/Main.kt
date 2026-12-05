@@ -29,6 +29,7 @@ fun main() {
     System.setProperty("java.awt.headless", "true")
     val config = Config.fromEnv()
     val services = createServices(config)
+    services.changes.start()
     log.info("PDSL {} — dados em {}", PROTOCOL_VERSION, config.dataDir.absolutePath)
     embeddedServer(Netty, port = config.port, host = "0.0.0.0") { pdslModule(services) }.start(wait = true)
 }
@@ -37,7 +38,11 @@ fun createServices(config: Config): Services {
     val db = Db(config.dbFile)
     val accounts = Accounts(db, config)
     bootstrapAdmin(accounts, config)
-    return Services(config, db, accounts, Library(db, config), ProgressStore(db), EventHub())
+    val library = Library(db, config)
+    val events = EventHub()
+    val changes = CatalogChanges(db, library, events)
+    library.listener = changes
+    return Services(config, db, accounts, library, ProgressStore(db), events, AnnotationStore(db), changes)
 }
 
 /** Creates the first admin from PDSL_ADMIN_USERNAME/PDSL_ADMIN_PASSWORD when the database has no users. */
