@@ -75,6 +75,27 @@ class ReaderRepository(private val app: Application, private val container: AppC
         epub = null
     }
 
+    /**
+     * Próximo volume da série (SPEC 4.9), para oferecer ao terminar uma publicação.
+     * `null` se a publicação não tem série, se o servidor não oferece séries ou se é o último.
+     */
+    suspend fun nextVolume(publication: Publication): Publication? {
+        val series = publication.series ?: return null
+        val seriesId = series.id ?: return null
+        if (container.sessions.current?.hasSeries != true || series.position == null) return null
+        return runCatching {
+            val all = mutableListOf<Publication>()
+            var next: String? = "/series/${java.net.URLEncoder.encode(seriesId, "UTF-8")}/publications"
+            var pages = 0
+            while (next != null && pages++ < 10) {
+                val feed = container.api.feed(next)
+                all += feed.publications
+                next = feed.page?.next
+            }
+            dev.pdsl.reader.data.SeriesOrder.nextVolume(publication, all.distinctBy { it.id })
+        }.getOrNull()
+    }
+
     private suspend fun openReadium(file: java.io.File): RPublication = withContext(Dispatchers.IO) {
         val asset = assetRetriever.retrieve(file).getOrNull()
             ?: throw IOException("Não foi possível ler o EPUB.")
@@ -121,6 +142,24 @@ class ReaderRepository(private val app: Application, private val container: AppC
                 TextContext(it.before?.takeLast(64), it.highlight?.take(128), it.after?.take(64))
             },
         )
+
+        /**
+         * Seleção do Readium → localizadores `locator` e `end` de um destaque (SPEC 7.2). O texto
+         * selecionado vai inteiro (até [textLimit]) e o contexto com até 64 caracteres de cada lado.
+         * Sem CFI: o Readium reencontra o trecho pelo texto (SPEC 7.7).
+         */
+        fun highlightFromSelection(locator: RLocator, textLimit: Int): Pair<Locator, Locator> {
+            val base = fromReadium(locator)
+            val start = base.copy(
+                text = TextContext(
+                    before = locator.text.before?.takeLast(64),
+                    highlight = locator.text.highlight?.take(textLimit),
+                    after = locator.text.after?.take(64),
+                ),
+            )
+            val end = base.copy(text = null)
+            return start to end
+        }
 
         /** Caminho decodificado e sem fragmento, como o servidor informa (ex.: "OEBPS/cap07.xhtml"). */
         private fun hrefPath(url: org.readium.r2.shared.util.Url): String =

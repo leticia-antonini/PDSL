@@ -6,7 +6,10 @@ import android.util.Size
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pdsl.reader.AppContainer
+import dev.pdsl.reader.data.Annotation
 import dev.pdsl.reader.data.DownloadState
+import dev.pdsl.reader.data.Locator
+import dev.pdsl.reader.data.Rect
 import dev.pdsl.reader.data.Progress
 import dev.pdsl.reader.data.PubFile
 import dev.pdsl.reader.data.Publication
@@ -20,7 +23,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +80,16 @@ class PageReaderViewModel(
 
     val downloads: StateFlow<Map<String, DownloadState>> = container.downloads.states
 
+    /** Marcadores, destaques e notas desta publicação (SPEC 7). */
+    val annotations: StateFlow<List<Annotation>> = container.annotations.flow(publicationId)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, container.annotations.current(publicationId))
+    val annotationsEnabled: Boolean get() = container.annotations.enabled
+    val noteLimit: Int get() = container.sessions.current?.noteLimit ?: 10_000
+
+    /** Próximo volume da série, oferecido no fim da última parte (SPEC 4.9). */
+    private val _nextVolume = MutableStateFlow<Publication?>(null)
+    val nextVolume: StateFlow<Publication?> = _nextVolume.asStateFlow()
+
     private val bitmaps = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 6).toInt()) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
@@ -104,6 +119,7 @@ class PageReaderViewModel(
         }
         val sequence = ReadingPlan.sequenceOf(publication, plan.file)
         openPart(publication, sequence, sequence.indexOf(plan.file), plan.start)
+        _nextVolume.value = container.readers.nextVolume(publication)
     }
 
     private suspend fun openPart(publication: Publication, sequence: List<PubFile>, partIndex: Int, start: StartPosition) {
@@ -187,6 +203,67 @@ class PageReaderViewModel(
             }
             openPart(ready.publication, ready.sequence, index, StartPosition.Beginning)
             onPageVisible(1)
+        }
+    }
+
+    // ------------------------------------------------------------ Anotações (SPEC 7)
+
+    /** Localizador `page` de uma página do arquivo aberto, sem fração rolada. */
+    private fun locatorFor(ready: PageReaderState.Ready, page: Int): Locator =
+        ReadingPlan.pageLocator(
+            ready.sequence, PagePosition(ready.partIndex, page), ready.mode == ReaderMode.VERTICAL,
+            pageCounts(ready.sequence, ready.file, ready.source.pageCount),
+        ).copy(pageProgression = null)
+
+    private fun sameFile(a: Annotation, file: PubFile) =
+        a.fileId == file.id || (a.fileSha256 != null && a.fileSha256 == file.sha256)
+
+    /** Destaques desenháveis numa página do arquivo aberto (SPEC 7.7: só no mesmo arquivo). */
+    fun highlightsOn(list: List<Annotation>, ready: PageReaderState.Ready, page: Int): List<Annotation> =
+        list.filter { it.kind == Annotation.HIGHLIGHT && !it.rects.isNullOrEmpty() && it.locator?.page == page && sameFile(it, ready.file) }
+
+    fun bookmarkOn(list: List<Annotation>, ready: PageReaderState.Ready, page: Int): Annotation? =
+        list.firstOrNull { it.kind == Annotation.BOOKMARK && it.locator?.page == page && sameFile(it, ready.file) }
+
+    fun toggleBookmark() {
+        val ready = _state.value as? PageReaderState.Ready ?: return
+        val page = _position.value.page
+        val existing = bookmarkOn(annotations.value, ready, page)
+        if (existing != null) container.annotations.delete(existing.id)
+        else container.annotations.create(publicationId, ready.file, Annotation.BOOKMARK, locatorFor(ready, page))
+    }
+
+    fun addHighlight(page: Int, rects: List<Rect>, color: String?, note: String?) {
+        val ready = _state.value as? PageReaderState.Ready ?: return
+        container.annotations.create(
+            publicationId, ready.file, Annotation.HIGHLIGHT, locatorFor(ready, page), rects = rects, color = color, note = note,
+        )
+    }
+
+    fun addNote(page: Int, note: String) {
+        val ready = _state.value as? PageReaderState.Ready ?: return
+        container.annotations.create(publicationId, ready.file, Annotation.NOTE, locatorFor(ready, page), note = note)
+    }
+
+    fun editAnnotation(id: String, color: String?, note: String?) = container.annotations.edit(id, color, note)
+
+    fun deleteAnnotation(id: String) = container.annotations.delete(id)
+
+    /** Vai até a anotação: página exata no mesmo arquivo, a parte certa, ou a fração global. */
+    fun goTo(a: Annotation) {
+        val ready = _state.value as? PageReaderState.Ready ?: return
+        val locator = a.locator ?: return
+        val page = locator.page
+        val index = ready.sequence.indexOfFirst { it.id == a.fileId }
+        when {
+            index == ready.partIndex && page != null && page in 1..ready.source.pageCount -> _jumps.tryEmit(Jump(page))
+            index >= 0 && container.downloads.isDownloaded(ready.sequence[index].id) -> viewModelScope.launch {
+                openPart(ready.publication, ready.sequence, index, StartPosition.Exact(locator))
+            }
+            else -> {
+                val pos = ReadingPlan.positionFor(ready.sequence, locator.progression, ready.mode == ReaderMode.VERTICAL)
+                if (pos.partIndex == ready.partIndex) _jumps.tryEmit(Jump(pos.page, pos.pageProgression)) else openPart(pos.partIndex)
+            }
         }
     }
 

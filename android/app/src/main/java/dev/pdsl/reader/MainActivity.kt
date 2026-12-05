@@ -1,5 +1,7 @@
 package dev.pdsl.reader
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,26 +27,51 @@ import dev.pdsl.reader.ui.LibraryScreen
 import dev.pdsl.reader.ui.PdslTheme
 import dev.pdsl.reader.ui.PublicationScreen
 import dev.pdsl.reader.ui.SearchScreen
+import dev.pdsl.reader.ui.SeriesScreen
+import dev.pdsl.reader.data.SeriesOrder
 import kotlinx.serialization.Serializable
 
 // Destinos da navegação (Navigation 3).
 @Serializable data object ConnectRoute : NavKey
 @Serializable data object LibraryRoute : NavKey
-@Serializable data object SearchRoute : NavKey
+@Serializable data class SearchRoute(val author: String? = null) : NavKey
 @Serializable data object DevicesRoute : NavKey
 @Serializable data class FeedRoute(val href: String, val title: String) : NavKey
 @Serializable data class PublicationRoute(val id: String) : NavKey
+@Serializable data class SeriesRoute(val id: String, val title: String) : NavKey
 @Serializable data class PageReaderRoute(val publicationId: String, val fileId: String?) : NavKey
 
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) handleIntent(intent)
         enableEdgeToEdge()
         setContent {
             PdslTheme {
                 Surface(Modifier.fillMaxSize()) { App() }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        intent?.getStringExtra(EXTRA_PUBLICATION)?.let { pendingPublication.value = it }
+    }
+
+    companion object {
+        private const val EXTRA_PUBLICATION = "dev.pdsl.reader.PUBLICATION"
+
+        /** Publicação a abrir, vinda de uma notificação ou do "próximo volume" do leitor EPUB. */
+        val pendingPublication = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
+        fun openPublicationIntent(context: Context, publicationId: String): Intent =
+            Intent(context, MainActivity::class.java)
+                .putExtra(EXTRA_PUBLICATION, publicationId)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     }
 }
 
@@ -67,6 +94,21 @@ private fun App() {
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
     }
 
+    // Notificação ou "próximo volume": abre a publicação por cima da pilha atual.
+    val pending by MainActivity.pendingPublication.collectAsStateWithLifecycle()
+    LaunchedEffect(pending, session == null) {
+        val id = pending ?: return@LaunchedEffect
+        if (session == null) return@LaunchedEffect
+        MainActivity.pendingPublication.value = null
+        if ((backStack.lastOrNull() as? PublicationRoute)?.id != id) backStack.add(PublicationRoute(id))
+    }
+
+    // Links de navegação para `/series/{id}/publications` abrem a tela da série.
+    fun openFeed(href: String, title: String) {
+        val seriesId = SeriesOrder.seriesIdFromHref(href)
+        backStack.add(if (seriesId != null) SeriesRoute(seriesId, title) else FeedRoute(href, title))
+    }
+
     NavDisplay(
         backStack = backStack,
         onBack = { pop() },
@@ -79,8 +121,8 @@ private fun App() {
             entry<LibraryRoute> {
                 LibraryScreen(
                     onOpenPublication = { backStack.add(PublicationRoute(it)) },
-                    onOpenFeed = { href, title -> backStack.add(FeedRoute(href, title)) },
-                    onSearch = { backStack.add(SearchRoute) },
+                    onOpenFeed = ::openFeed,
+                    onSearch = { backStack.add(SearchRoute()) },
                     onDevices = { backStack.add(DevicesRoute) },
                 )
             }
@@ -90,14 +132,23 @@ private fun App() {
                     title = route.title,
                     onBack = ::pop,
                     onOpenPublication = { backStack.add(PublicationRoute(it)) },
-                    onOpenFeed = { href, title -> backStack.add(FeedRoute(href, title)) },
+                    onOpenFeed = ::openFeed,
                 )
             }
-            entry<SearchRoute> {
+            entry<SearchRoute> { route ->
                 SearchScreen(
+                    initialAuthor = route.author,
                     onBack = ::pop,
                     onOpenPublication = { backStack.add(PublicationRoute(it)) },
-                    onOpenFeed = { href, title -> backStack.add(FeedRoute(href, title)) },
+                    onOpenFeed = ::openFeed,
+                )
+            }
+            entry<SeriesRoute> { route ->
+                SeriesScreen(
+                    seriesId = route.id,
+                    title = route.title,
+                    onBack = ::pop,
+                    onOpenPublication = { backStack.add(PublicationRoute(it)) },
                 )
             }
             entry<PublicationRoute> { route ->
@@ -105,10 +156,18 @@ private fun App() {
                     publicationId = route.id,
                     onBack = ::pop,
                     onOpenPaged = { fileId -> backStack.add(PageReaderRoute(route.id, fileId)) },
+                    onOpenSeries = { id, title -> backStack.add(SeriesRoute(id, title)) },
+                    onSearchAuthor = { backStack.add(SearchRoute(author = it)) },
                 )
             }
             entry<PageReaderRoute> { route ->
-                PageReaderScreen(route.publicationId, route.fileId, onBack = ::pop)
+                PageReaderScreen(
+                    route.publicationId, route.fileId, onBack = ::pop,
+                    onOpenPublication = { id ->
+                        pop()
+                        backStack.add(PublicationRoute(id))
+                    },
+                )
             }
             entry<DevicesRoute> { DevicesScreen(onBack = ::pop) }
         },

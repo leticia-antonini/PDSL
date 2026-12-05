@@ -18,7 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
@@ -86,6 +86,8 @@ fun LibraryScreen(
         onPauseOrDispose { job.cancel() }
     }
 
+    AskNotificationPermissionOnce()
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -99,7 +101,7 @@ fun LibraryScreen(
                         modifier = Modifier.padding(horizontal = 8.dp),
                     )
                     if (session?.hasSearch == true) IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, "Buscar") }
-                    IconButton(onClick = onDevices) { Icon(Icons.Filled.Devices, "Dispositivos e conta") }
+                    IconButton(onClick = onDevices) { Icon(Icons.Filled.Settings, "Conta e configurações") }
                 },
             )
         },
@@ -168,6 +170,10 @@ private fun HomeTab(onOpenPublication: (String) -> Unit, onOpenFeed: (String, St
     LaunchedEffect(Unit) { load() }
     // Quando outra leitura chega (WebSocket), atualiza "Continuar lendo".
     LaunchedEffect(Unit) { container.sync.remoteChanges.collect { load() } }
+    // Livro novo no servidor (tópico `catalog`): atualiza "Adicionados recentemente".
+    LaunchedEffect(Unit) {
+        container.events.events.collect { if (it is dev.pdsl.reader.data.ServerEvent.CatalogChanged) load() }
+    }
 
     when (val s = state) {
         Load.Loading -> CenteredLoading()

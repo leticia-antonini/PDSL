@@ -16,6 +16,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -24,9 +27,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 sealed interface ServerEvent {
-    data class Ready(val deviceId: String?, val serverTime: String?) : ServerEvent
+    data class Ready(val deviceId: String?, val serverTime: String?, val topics: List<String>? = null) : ServerEvent
     data class ProgressUpdated(val progress: Progress) : ServerEvent
-    data class ProgressDeleted(val publicationId: String, val deviceId: String?) : ServerEvent
+    data class ProgressDeleted(val publicationId: String, val deviceId: String?, val deletedAt: String? = null) : ServerEvent
+    /** Novo na 0.2 (tópico `annotations`). */
+    data class AnnotationUpdated(val annotation: Annotation) : ServerEvent
+    /** `publication.added`, `publication.updated` ou `publication.removed` (tópico `catalog`). */
+    data class CatalogChanged(val change: CatalogChange) : ServerEvent
 }
 
 enum class EventsStatus { Off, Connecting, Connected }
@@ -76,6 +83,7 @@ class EventsClient(
                     send(Frame.Text(json.encodeToString(JsonObject.serializer(), buildJsonObject {
                         put("type", "auth")
                         put("token", session.token)
+                        put("topics", buildJsonArray { topicsFor(session).forEach { add(it) } })
                     })))
                     for (frame in incoming) {
                         if (frame !is Frame.Text) continue
@@ -110,6 +118,7 @@ class EventsClient(
             "ready" -> ServerEvent.Ready(
                 deviceId = obj["deviceId"]?.jsonPrimitive?.contentOrNull,
                 serverTime = obj["serverTime"]?.jsonPrimitive?.contentOrNull,
+                topics = (obj["topics"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull },
             )
             "progress.updated" -> ServerEvent.ProgressUpdated(
                 json.decodeFromJsonElement(Progress.serializer(), obj.getValue("progress")),
@@ -117,6 +126,14 @@ class EventsClient(
             "progress.deleted" -> ServerEvent.ProgressDeleted(
                 publicationId = obj.getValue("publicationId").jsonPrimitive.content,
                 deviceId = obj["deviceId"]?.jsonPrimitive?.contentOrNull,
+                deletedAt = obj["deletedAt"]?.jsonPrimitive?.contentOrNull,
+            )
+            "annotation.updated" -> ServerEvent.AnnotationUpdated(
+                json.decodeFromJsonElement(Annotation.serializer(), obj.getValue("annotation")),
+            )
+            // O evento de catálogo é o próprio objeto de mudança (SPEC 8.4), com `type` = tipo da mudança.
+            CatalogChange.ADDED, CatalogChange.UPDATED, CatalogChange.REMOVED -> ServerEvent.CatalogChanged(
+                json.decodeFromJsonElement(CatalogChange.serializer(), obj),
             )
             else -> null // tipos desconhecidos são ignorados (SPEC 6.8)
         }
@@ -125,6 +142,13 @@ class EventsClient(
     companion object {
         private const val TAG = "PdslEvents"
         const val CLOSE_UNAUTHORIZED: Short = 4401
+
+        /** Tópicos pedidos no `auth` conforme as capacidades do servidor (SPEC 8.3). */
+        fun topicsFor(session: Session): List<String> = buildList {
+            if (session.hasProgress) add("progress")
+            if (session.hasAnnotations) add("annotations")
+            if (session.hasCatalogEvents) add("catalog")
+        }
 
         fun eventsUrl(api: String): String {
             val base = api.trimEnd('/')

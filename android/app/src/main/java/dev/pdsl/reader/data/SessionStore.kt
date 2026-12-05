@@ -14,10 +14,32 @@ data class Session(
     val username: String,
     val token: String,
     val deviceId: String,
+    /** Versão do protocolo anunciada pelo servidor (ex.: "0.2"). */
+    val pdslVersion: String? = null,
+    val formats: List<String> = emptyList(),
+    val searchFilters: Set<String> = emptySet(),
+    val searchSorts: List<String> = emptyList(),
+    val noteLimit: Int? = null,
+    val textLimit: Int? = null,
 ) {
     val hasEvents get() = "events" in features
     val hasSearch get() = "search" in features
     val hasProgress get() = "progress" in features
+    val hasAnnotations get() = "annotations" in features
+    val hasSeries get() = "series" in features
+    val hasCatalogEvents get() = "catalog-events" in features
+
+    /** Atualiza o que veio da descoberta, mantendo conta e token. */
+    fun withDiscovery(d: Discovery) = copy(
+        serverName = d.name ?: serverName,
+        features = d.features.toSet(),
+        pdslVersion = d.pdsl,
+        formats = d.formats,
+        searchFilters = d.search?.filters?.toSet() ?: if ("search" in d.features) setOf("q") else emptySet(),
+        searchSorts = d.search?.sort.orEmpty(),
+        noteLimit = d.limits?.annotationNote,
+        textLimit = d.limits?.annotationText,
+    )
 }
 
 /**
@@ -45,6 +67,12 @@ class SessionStore(context: Context) {
             .putString("username", session.username)
             .putString("token", session.token)
             .putString("deviceId", session.deviceId)
+            .putString("pdslVersion", session.pdslVersion)
+            .putString("formats", session.formats.joinToString("\n"))
+            .putStringSet("searchFilters", session.searchFilters)
+            .putString("searchSorts", session.searchSorts.joinToString("\n"))
+            .putInt("noteLimit", session.noteLimit ?: -1)
+            .putInt("textLimit", session.textLimit ?: -1)
             .putString("lastServerUrl", session.serverUrl)
             .apply()
         _session.value = session
@@ -66,6 +94,14 @@ class SessionStore(context: Context) {
             username = prefs.getString("username", "") ?: "",
             token = token,
             deviceId = prefs.getString("deviceId", "") ?: "",
+            pdslVersion = prefs.getString("pdslVersion", null),
+            formats = prefs.getString("formats", null).lines(),
+            searchFilters = prefs.getStringSet("searchFilters", emptySet()) ?: emptySet(),
+            searchSorts = prefs.getString("searchSorts", null).lines(),
+            noteLimit = prefs.getInt("noteLimit", -1).takeIf { it > 0 },
+            textLimit = prefs.getInt("textLimit", -1).takeIf { it > 0 },
         )
     }
 }
+
+private fun String?.lines(): List<String> = this?.split('\n')?.filter { it.isNotBlank() }.orEmpty()

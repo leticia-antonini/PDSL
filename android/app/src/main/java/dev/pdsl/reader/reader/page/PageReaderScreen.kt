@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -29,6 +30,10 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FormatListBulleted
@@ -61,6 +66,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -88,7 +94,13 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.pdsl.reader.container
+import dev.pdsl.reader.data.Annotation
 import dev.pdsl.reader.data.DownloadState
+import dev.pdsl.reader.data.Rect as PageRect
+import dev.pdsl.reader.reader.AnnotationDraft
+import dev.pdsl.reader.reader.AnnotationEditorSheet
+import dev.pdsl.reader.reader.AnnotationsListSheet
+import dev.pdsl.reader.reader.percentLabel
 import dev.pdsl.reader.data.Progress
 import dev.pdsl.reader.data.PubFile
 import kotlinx.coroutines.FlowPreview
@@ -98,7 +110,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
-fun PageReaderScreen(publicationId: String, fileId: String?, onBack: () -> Unit) {
+fun PageReaderScreen(publicationId: String, fileId: String?, onBack: () -> Unit, onOpenPublication: (String) -> Unit) {
     val context = LocalContext.current
     val vm: PageReaderViewModel = viewModel(key = "page:$publicationId:$fileId") {
         PageReaderViewModel(context.container, publicationId, fileId)
@@ -120,49 +132,158 @@ fun PageReaderScreen(publicationId: String, fileId: String?, onBack: () -> Unit)
                 Spacer(Modifier.size(16.dp))
                 Button(onClick = onBack) { Text("Voltar") }
             }
-            is PageReaderState.Ready -> ReaderContent(vm, s, onBack)
+            is PageReaderState.Ready -> ReaderContent(vm, s, onBack, onOpenPublication)
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderContent(vm: PageReaderViewModel, ready: PageReaderState.Ready, onBack: () -> Unit) {
+private fun ReaderContent(vm: PageReaderViewModel, ready: PageReaderState.Ready, onBack: () -> Unit, onOpenPublication: (String) -> Unit) {
     var chromeVisible by remember { mutableStateOf(true) }
     var showContents by remember { mutableStateOf(false) }
+    var showAnnotations by remember { mutableStateOf(false) }
+    /** Modo destaque: arrastar sobre a página desenha uma região (SPEC 7.2, `rects`). */
+    var drawMode by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<PageEditing?>(null) }
     val position by vm.position.collectAsState()
     val pendingRemote by vm.pendingRemote.collectAsState()
+    val annotations by vm.annotations.collectAsState()
+    val nextVolume by vm.nextVolume.collectAsState()
     val toggleChrome = { chromeVisible = !chromeVisible }
+    val marks = PageMarks(
+        annotations = annotations,
+        drawMode = drawMode,
+        onHighlightTap = { a -> editing = PageEditing.Existing(a) },
+        onDrawn = { page, rect -> editing = PageEditing.NewHighlight(page, rect) },
+    )
 
     androidx.compose.runtime.key(ready.generation) {
         if (ready.mode == ReaderMode.VERTICAL) {
-            WebtoonView(vm, ready, onTap = toggleChrome)
+            WebtoonView(vm, ready, onTap = toggleChrome, marks = marks)
         } else {
-            PagedView(vm, ready, onTapCenter = toggleChrome)
+            PagedView(vm, ready, onTapCenter = toggleChrome, marks = marks)
         }
     }
 
     val atEnd = position.page >= ready.source.pageCount
     Box(Modifier.fillMaxSize()) {
-        AnimatedVisibility(chromeVisible, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter)) {
-            ReaderTopBar(vm, ready, onBack, onContents = { showContents = true })
+        Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+            AnimatedVisibility(chromeVisible, enter = fadeIn(), exit = fadeOut()) {
+                ReaderTopBar(
+                    vm, ready, onBack,
+                    onContents = { showContents = true },
+                    bookmarked = vm.bookmarkOn(annotations, ready, position.page) != null,
+                    drawMode = drawMode,
+                    onToggleDraw = { drawMode = !drawMode },
+                    onAnnotations = { showAnnotations = true },
+                )
+            }
+            if (drawMode) DrawModeBanner(onDone = { drawMode = false })
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
             if (atEnd && ready.hasNextPart) NextPartCard(vm, ready)
+            val next = nextVolume
+            if (atEnd && !ready.hasNextPart && next != null) NextVolumeCard(next.title, onOpen = { onOpenPublication(next.id) })
             AnimatedVisibility(chromeVisible, enter = fadeIn(), exit = fadeOut()) {
-                ReaderBottomBar(vm, ready, position.page)
+                ReaderBottomBar(vm, ready, position.page, onAddNote = if (vm.annotationsEnabled) {
+                    { editing = PageEditing.NewNote(position.page) }
+                } else null)
             }
         }
     }
 
     if (showContents) ContentsSheet(vm, ready, position.page, onDismiss = { showContents = false })
+    if (showAnnotations) {
+        AnnotationsListSheet(
+            annotations = annotations,
+            currentFileId = ready.file.id,
+            describe = { a -> describePage(ready, a) },
+            onOpen = { a -> showAnnotations = false; vm.goTo(a) },
+            onEdit = { a -> showAnnotations = false; editing = PageEditing.Existing(a) },
+            onDismiss = { showAnnotations = false },
+        )
+    }
+    editing?.let { e ->
+        val draft = when (e) {
+            is PageEditing.Existing -> AnnotationDraft(e.annotation.kind, e.annotation.color ?: "yellow", e.annotation.note, e.annotation.locator?.text?.highlight, e.annotation.id)
+            is PageEditing.NewHighlight -> AnnotationDraft(Annotation.HIGHLIGHT, "yellow", excerpt = "Região na página ${e.page}")
+            is PageEditing.NewNote -> AnnotationDraft(Annotation.NOTE, null, excerpt = "Página ${e.page}")
+        }
+        AnnotationEditorSheet(
+            draft = draft,
+            noteLimit = vm.noteLimit,
+            onSave = { color, note ->
+                editing = null
+                when (e) {
+                    is PageEditing.Existing -> vm.editAnnotation(e.annotation.id, color, note)
+                    is PageEditing.NewHighlight -> vm.addHighlight(e.page, listOf(e.rect), color, note)
+                    is PageEditing.NewNote -> note?.let { vm.addNote(e.page, it) }
+                }
+            },
+            onDelete = (e as? PageEditing.Existing)?.let { ex -> { editing = null; vm.deleteAnnotation(ex.annotation.id) } },
+            onDismiss = { editing = null },
+        )
+    }
     pendingRemote?.let { RemotePositionDialog(it, ready, vm) }
+}
+
+/** O que está aberto no editor de anotações. */
+private sealed interface PageEditing {
+    data class Existing(val annotation: Annotation) : PageEditing
+    data class NewHighlight(val page: Int, val rect: PageRect) : PageEditing
+    data class NewNote(val page: Int) : PageEditing
+}
+
+/** Anotações e callbacks repassados às páginas. */
+private class PageMarks(
+    val annotations: List<Annotation>,
+    val drawMode: Boolean,
+    val onHighlightTap: (Annotation) -> Unit,
+    val onDrawn: (page: Int, rect: PageRect) -> Unit,
+)
+
+private fun describePage(ready: PageReaderState.Ready, a: Annotation): String {
+    val file = ready.sequence.firstOrNull { it.id == a.fileId }
+    val page = a.locator?.page
+    return listOfNotNull(
+        file?.let { partLabel(it) },
+        page?.let { "Página $it" } ?: percentLabel(a.locator?.progression),
+    ).joinToString(" · ")
+}
+
+@Composable
+private fun DrawModeBanner(onDone: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Arraste sobre a página para destacar uma região.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = onDone) { Text("Concluir") }
+        }
+    }
+}
+
+@Composable
+private fun NextVolumeCard(title: String, onOpen: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Próximo volume", style = MaterialTheme.typography.titleSmall)
+                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.size(12.dp))
+            Button(onClick = onOpen) { Text("Abrir") }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Modo paginado (LTR e mangá RTL)
 
 @Composable
-private fun PagedView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onTapCenter: () -> Unit) {
+private fun PagedView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onTapCenter: () -> Unit, marks: PageMarks) {
     val rtl = ready.mode == ReaderMode.RTL
     val pagerState = rememberPagerState(initialPage = ready.start.page - 1) { ready.source.pageCount }
     var zoomed by remember { mutableStateOf(false) }
@@ -182,13 +303,18 @@ private fun PagedView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onT
             state = pagerState,
             reverseLayout = rtl,
             beyondViewportPageCount = 1,
-            userScrollEnabled = !zoomed,
+            userScrollEnabled = !zoomed && !marks.drawMode,
             key = { it },
             modifier = Modifier.fillMaxSize(),
         ) { index ->
             ZoomablePage(
                 vm = vm,
                 index = index,
+                pageSize = ready.sizes[index],
+                highlights = vm.highlightsOn(marks.annotations, ready, index + 1),
+                drawMode = marks.drawMode,
+                onHighlightTap = marks.onHighlightTap,
+                onDrawn = { marks.onDrawn(index + 1, it) },
                 targetWidth = targetWidth,
                 onZoomChanged = { zoomed = it },
                 onTap = { offset, size ->
@@ -213,6 +339,11 @@ private fun PagedView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onT
 private fun ZoomablePage(
     vm: PageReaderViewModel,
     index: Int,
+    pageSize: android.util.Size,
+    highlights: List<Annotation>,
+    drawMode: Boolean,
+    onHighlightTap: (Annotation) -> Unit,
+    onDrawn: (PageRect) -> Unit,
     targetWidth: Int,
     onZoomChanged: (Boolean) -> Unit,
     onTap: (Offset, IntSize) -> Unit,
@@ -221,6 +352,8 @@ private fun ZoomablePage(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var size by remember { mutableStateOf(IntSize.Zero) }
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragEnd by remember { mutableStateOf<Offset?>(null) }
     val transform = rememberTransformableState { zoomChange, panChange, _ ->
         scale = (scale * zoomChange).coerceIn(1f, 5f)
         val maxX = size.width * (scale - 1) / 2
@@ -231,36 +364,74 @@ private fun ZoomablePage(
         )
     }
     LaunchedEffect(scale > 1f) { onZoomChanged(scale > 1f) }
+    val image = PageGeometry.fittedRect(size, pageSize)
+    // Os gestos ficam ativos entre recomposições: leem sempre os valores atuais.
+    val currentImage by rememberUpdatedState(image)
+    val currentHighlights by rememberUpdatedState(highlights)
+    val currentOnDrawn by rememberUpdatedState(onDrawn)
+    val currentOnHighlightTap by rememberUpdatedState(onHighlightTap)
+    val currentOnTap by rememberUpdatedState(onTap)
+
+    /** Toque na tela → ponto na página sem zoom (desfaz o graphicsLayer). */
+    fun untransform(p: Offset): Offset {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        return center + (p - center - offset) / scale
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .onSizeChanged { size = it }
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onDoubleTap = {
-                        if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
-                    },
-                    onTap = { onTap(it, size) },
-                )
+            .pointerInput(drawMode) {
+                if (drawMode) {
+                    detectDragGestures(
+                        onDragStart = { dragStart = untransform(it); dragEnd = dragStart },
+                        onDrag = { change, _ -> dragEnd = untransform(change.position) },
+                        onDragEnd = {
+                            val a = dragStart
+                            val b = dragEnd
+                            dragStart = null
+                            dragEnd = null
+                            if (a != null && b != null) PageGeometry.toPageRect(currentImage, a, b)?.let(currentOnDrawn)
+                        },
+                        onDragCancel = { dragStart = null; dragEnd = null },
+                    )
+                } else {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
+                        },
+                        onTap = {
+                            val hit = PageGeometry.hit(currentHighlights, currentImage, untransform(it))
+                            if (hit != null) currentOnHighlightTap(hit) else currentOnTap(it, size)
+                        },
+                    )
+                }
             }
-            .transformable(transform, canPan = { scale > 1f }),
+            .transformable(transform, canPan = { scale > 1f }, enabled = !drawMode),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap == null) {
             CircularProgressIndicator()
         } else {
+            val layer = Modifier.fillMaxSize().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+            }
             Image(
                 bitmap = bitmap,
                 contentDescription = "Página ${index + 1}",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offset.x
-                    translationY = offset.y
-                },
+                modifier = layer,
             )
+            val a = dragStart
+            val b = dragEnd
+            val preview = if (a != null && b != null) androidx.compose.ui.geometry.Rect(
+                minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y),
+            ) else null
+            if (highlights.isNotEmpty() || preview != null) HighlightsCanvas(highlights, image, preview, layer)
         }
     }
 }
@@ -269,7 +440,7 @@ private fun ZoomablePage(
 
 @OptIn(FlowPreview::class)
 @Composable
-private fun WebtoonView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onTap: () -> Unit) {
+private fun WebtoonView(vm: PageReaderViewModel, ready: PageReaderState.Ready, onTap: () -> Unit, marks: PageMarks) {
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = ready.start.page - 1)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -302,19 +473,61 @@ private fun WebtoonView(vm: PageReaderViewModel, ready: PageReaderState.Ready, o
 
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { onTap() }) },
+            // No modo destaque a lista para de rolar, para o arraste desenhar a região.
+            userScrollEnabled = !marks.drawMode,
+            modifier = Modifier.fillMaxSize(),
         ) {
             items(count = ready.source.pageCount, key = { it }) { index ->
                 val s = ready.sizes[index]
                 val bitmap = rememberPageBitmap(vm, index, widthPx)
+                val highlights = vm.highlightsOn(marks.annotations, ready, index + 1)
+                var itemSize by remember { mutableStateOf(IntSize.Zero) }
+                var dragStart by remember { mutableStateOf<Offset?>(null) }
+                var dragEnd by remember { mutableStateOf<Offset?>(null) }
+                // A caixa tem a proporção da página: a imagem ocupa tudo.
+                val image = androidx.compose.ui.geometry.Rect(0f, 0f, itemSize.width.toFloat(), itemSize.height.toFloat())
+                val currentImage by rememberUpdatedState(image)
+                val currentHighlights by rememberUpdatedState(highlights)
                 Box(
-                    Modifier.fillMaxWidth().aspectRatio(s.width.toFloat() / s.height.coerceAtLeast(1)),
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(s.width.toFloat() / s.height.coerceAtLeast(1))
+                        .onSizeChanged { itemSize = it }
+                        .pointerInput(marks.drawMode) {
+                            if (marks.drawMode) {
+                                detectDragGestures(
+                                    onDragStart = { dragStart = it; dragEnd = it },
+                                    onDrag = { change, _ -> dragEnd = change.position },
+                                    onDragEnd = {
+                                        val a = dragStart
+                                        val b = dragEnd
+                                        dragStart = null
+                                        dragEnd = null
+                                        if (a != null && b != null) PageGeometry.toPageRect(currentImage, a, b)?.let { marks.onDrawn(index + 1, it) }
+                                    },
+                                    onDragCancel = { dragStart = null; dragEnd = null },
+                                )
+                            } else {
+                                detectTapGestures(onTap = {
+                                    val hit = PageGeometry.hit(currentHighlights, currentImage, it)
+                                    if (hit != null) marks.onHighlightTap(hit) else onTap()
+                                })
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     if (bitmap == null) {
                         CircularProgressIndicator()
                     } else {
                         Image(bitmap, "Página ${index + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.FillWidth)
+                        val a = dragStart
+                        val b = dragEnd
+                        val preview = if (a != null && b != null) androidx.compose.ui.geometry.Rect(
+                            minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y),
+                        ) else null
+                        if (highlights.isNotEmpty() || preview != null) {
+                            HighlightsCanvas(highlights, image, preview, Modifier.fillMaxSize())
+                        }
                     }
                 }
             }
@@ -334,7 +547,16 @@ private fun rememberPageBitmap(vm: PageReaderViewModel, index: Int, width: Int):
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReaderTopBar(vm: PageReaderViewModel, ready: PageReaderState.Ready, onBack: () -> Unit, onContents: () -> Unit) {
+private fun ReaderTopBar(
+    vm: PageReaderViewModel,
+    ready: PageReaderState.Ready,
+    onBack: () -> Unit,
+    onContents: () -> Unit,
+    bookmarked: Boolean,
+    drawMode: Boolean,
+    onToggleDraw: () -> Unit,
+    onAnnotations: () -> Unit,
+) {
     var modeMenu by remember { mutableStateOf(false) }
     TopAppBar(
         title = {
@@ -349,6 +571,18 @@ private fun ReaderTopBar(vm: PageReaderViewModel, ready: PageReaderState.Ready, 
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Voltar") }
         },
         actions = {
+            if (vm.annotationsEnabled) {
+                IconButton(onClick = vm::toggleBookmark) {
+                    Icon(
+                        if (bookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                        if (bookmarked) "Tirar marcador" else "Marcar esta página",
+                    )
+                }
+                IconButton(onClick = onToggleDraw) {
+                    Icon(Icons.Filled.BorderColor, if (drawMode) "Sair do modo destaque" else "Destacar região", tint = if (drawMode) Color(0xFFFFE066) else Color.White)
+                }
+                IconButton(onClick = onAnnotations) { Icon(Icons.Filled.Bookmarks, "Marcadores e anotações") }
+            }
             IconButton(onClick = onContents) { Icon(Icons.Filled.FormatListBulleted, "Capítulos") }
             Box {
                 IconButton(onClick = { modeMenu = true }) { Icon(Icons.Filled.ViewDay, "Modo de leitura") }
@@ -377,7 +611,7 @@ private fun ReaderTopBar(vm: PageReaderViewModel, ready: PageReaderState.Ready, 
 }
 
 @Composable
-private fun ReaderBottomBar(vm: PageReaderViewModel, ready: PageReaderState.Ready, page: Int) {
+private fun ReaderBottomBar(vm: PageReaderViewModel, ready: PageReaderState.Ready, page: Int, onAddNote: (() -> Unit)?) {
     val total = ready.source.pageCount
     var dragging by remember(page) { mutableStateOf<Float?>(null) }
     Surface(color = Color.Black.copy(alpha = 0.75f), contentColor = Color.White) {
@@ -400,6 +634,9 @@ private fun ReaderBottomBar(vm: PageReaderViewModel, ready: PageReaderState.Read
                 if (ready.sequence.size > 1) {
                     Text("Parte ${ready.partIndex + 1} de ${ready.sequence.size}", style = MaterialTheme.typography.bodyMedium)
                 }
+            }
+            if (onAddNote != null) {
+                TextButton(onClick = onAddNote) { Text("Nota nesta página", color = Color.White) }
             }
         }
     }

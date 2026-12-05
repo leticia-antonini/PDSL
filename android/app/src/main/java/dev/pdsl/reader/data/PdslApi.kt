@@ -26,7 +26,22 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.net.URI
 
-class ApiException(val status: Int, val problem: Problem?, message: String) : Exception(message)
+class ApiException(val status: Int, val problem: Problem?, message: String) : Exception(message) {
+    /** Compara pelo fim do `type` (SPEC 10: o prefixo do domínio é só ilustrativo). */
+    fun isType(name: String) = problem?.type?.substringAfterLast('/') == name
+
+    /** `400 invalid-cursor`: recomeçar da primeira página (SPEC 4.2). */
+    val isInvalidCursor get() = status == 400 && isType("invalid-cursor")
+
+    /** `410 since-too-old`: sincronização completa, sem `since` (SPEC 4.2.1). */
+    val isSinceTooOld get() = status == 410
+}
+
+sealed interface AnnotationPutResult {
+    data class Saved(val annotation: Annotation) : AnnotationPutResult
+    /** `409 stale-annotation`: o servidor tem uma versão mais recente, que vira a cópia local (SPEC 7.3). */
+    data class Stale(val current: Annotation) : AnnotationPutResult
+}
 
 sealed interface PutResult {
     data class Saved(val progress: Progress) : PutResult
@@ -38,7 +53,8 @@ sealed interface PutResult {
 class PdslApi(
     private val http: HttpClient,
     private val json: Json,
-    private val sessions: SessionStore,
+    /** URL base da API da conta conectada (SPEC 2), ou `null` sem sessão. */
+    private val apiBase: () -> String?,
 ) {
     private val _unauthorized = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /** Emite quando o servidor responde 401: o token foi revogado (SPEC 3.2). */
@@ -89,9 +105,54 @@ class PdslApi(
 
     suspend fun feed(href: String): Feed = authed { get(url(href)) }.ok().body()
 
-    suspend fun search(query: String): Feed = authed {
-        get(url("/catalog/search")) { parameter("q", query) }
-    }.ok().body()
+    // ------------------------------------------------------------ Séries (SPEC 4.9)
+
+    suspend fun series(id: String): Series = authed { get(url("/series/${enc(id)}")) }.ok().body()
+
+    suspend fun seriesList(href: String = "/series"): SeriesPage = authed { get(url(href)) }.ok().body()
+
+    // ------------------------------------------------------------ Mudanças no catálogo (SPEC 4.11)
+
+    /** `GET /catalog/changes`, todas as páginas. Sem [since] só devolve o ponto de partida (`until`). */
+    suspend fun catalogChanges(since: String?): ChangesPage {
+        val all = mutableListOf<CatalogChange>()
+        val until = incremental("/catalog/changes", since) { element ->
+            val page = json.decodeFromJsonElement(ChangesPage.serializer(), element)
+            all += page.changes
+            page.until to page.page?.next
+        }
+        return ChangesPage(all.distinctBy { it.id }, until)
+    }
+
+    // ------------------------------------------------------------ Anotações (SPEC 7)
+
+    suspend fun putAnnotation(annotation: Annotation): AnnotationPutResult {
+        val response = authed {
+            put(url("/annotations/${enc(annotation.id)}")) {
+                contentType(ContentType.Application.Json)
+                // Campos do servidor não vão no corpo.
+                setBody(annotation.copy(deviceId = null, receivedAt = null))
+            }
+        }
+        if (response.status == HttpStatusCode.Conflict) {
+            val problem = json.decodeFromString(Problem.serializer(), response.bodyAsText())
+            val current = problem.current ?: throw ApiException(409, problem, "409 sem anotação atual")
+            return AnnotationPutResult.Stale(json.decodeFromJsonElement(Annotation.serializer(), current))
+        }
+        return AnnotationPutResult.Saved(response.ok().body())
+    }
+
+    /** `GET /annotations?since=…`, todas as páginas (SPEC 7.5). */
+    suspend fun annotationsSince(since: String?): AnnotationPage {
+        val all = mutableListOf<Annotation>()
+        val until = incremental("/annotations", since) { element ->
+            val page = json.decodeFromJsonElement(AnnotationPage.serializer(), element)
+            all += page.annotations
+            page.until to page.page?.next
+        }
+        // Repetidos (SPEC 4.2): fica a última versão recebida.
+        return AnnotationPage(all.associateBy { it.id }.values.toList(), until)
+    }
 
     suspend fun publication(id: String): Publication = authed { get(url("/publications/$id")) }.ok().body()
 
@@ -127,27 +188,57 @@ class PdslApi(
     suspend fun progressSince(since: String?): ProgressPage {
         val all = mutableListOf<Progress>()
         val deleted = mutableListOf<DeletedProgress>()
-        var next: String? = "/progress" + (since?.let { "?since=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
-        while (next != null) {
-            val href = next
-            val element: JsonElement = authed { get(url(href)) }.ok().body()
+        val until = incremental("/progress", since) { element ->
             if (element is JsonArray) {
+                // Servidor 0.1 que devolve só uma lista.
                 all += element.map { json.decodeFromJsonElement(Progress.serializer(), it) }
-                next = null
+                null to null
             } else {
                 val page = json.decodeFromJsonElement(ProgressPage.serializer(), element)
                 all += page.progress
                 deleted += page.deleted
-                next = page.page?.next
+                page.until to page.page?.next
             }
         }
-        return ProgressPage(all, deleted)
+        return ProgressPage(all, deleted, until)
+    }
+
+    /**
+     * Percorre uma lista incremental (SPEC 4.2.1) até `page.next` ser `null` e devolve o `until`.
+     * Cursor inválido recomeça a mesma consulta do início; `410` sobe como [ApiException]
+     * para quem chama fazer a sincronização completa.
+     */
+    private suspend fun incremental(
+        path: String,
+        since: String?,
+        onPage: (JsonElement) -> Pair<String?, String?>,
+    ): String? {
+        val first = path + (since?.let { "?since=" + enc(it) } ?: "")
+        var restarts = 0
+        var next: String? = first
+        var until: String? = null
+        while (next != null) {
+            val href = next
+            val element: JsonElement = try {
+                authed { get(url(href)) }.ok().body()
+            } catch (e: ApiException) {
+                if (e.isInvalidCursor && href != first && restarts++ < 2) {
+                    next = first
+                    continue
+                }
+                throw e
+            }
+            val (pageUntil, pageNext) = onPage(element)
+            until = pageUntil ?: until
+            next = pageNext
+        }
+        return until
     }
 
     // ------------------------------------------------------------ URLs
 
     /** Resolve um `href` do protocolo, relativo à URL base `api` (SPEC 2). */
-    fun url(href: String): String = resolveHref(sessions.current?.api ?: error("Sem sessão"), href)
+    fun url(href: String): String = resolveHref(apiBase() ?: error("Sem sessão"), href)
 
     private suspend fun authed(block: suspend HttpClient.() -> HttpResponse): HttpResponse {
         val response = http.block()
@@ -172,6 +263,8 @@ class PdslApi(
         }
         return ApiException(status.value, problem, message)
     }
+
+    private fun enc(value: String) = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun listIn(element: JsonElement, vararg keys: String): List<JsonElement> = when (element) {
         is JsonArray -> element
