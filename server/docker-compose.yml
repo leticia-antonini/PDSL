@@ -1,0 +1,26 @@
+# Servidor PDSL self-hosted.
+#   docker compose up -d
+# Depois abra http://localhost:8080/admin para criar a conta de administrador.
+services:
+  pdsl:
+    build: .
+    image: pdsl-server:latest
+    container_name: pdsl
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Endereço que os apps usam para chegar ao servidor. Deixe vazio para detectar pelo pedido.
+      PDSL_PUBLIC_URL: ${PDSL_PUBLIC_URL:-}
+      PDSL_SERVER_NAME: ${PDSL_SERVER_NAME:-Biblioteca PDSL}
+      # Use "true" quando houver um proxy reverso (Caddy, Nginx, Traefik) na frente fazendo HTTPS.
+      PDSL_TRUST_PROXY: ${PDSL_TRUST_PROXY:-false}
+      # Opcional: cria o administrador no primeiro início, sem passar pela tela de configuração.
+      PDSL_ADMIN_USERNAME: ${PDSL_ADMIN_USERNAME:-}
+      PDSL_ADMIN_PASSWORD: ${PDSL_ADMIN_PASSWORD:-}
+      TZ: ${TZ:-America/Sao_Paulo}
+    volumes:
+      # Banco SQLite, arquivos do acervo e capas.
+      - ./data:/data
+      # Coloque aqui EPUB/PDF/CBZ/CBR para importar pela interface de admin (só leitura).
+      - ./import:/import:ro
