@@ -1,0 +1,73 @@
+# Compila e assina o APK do app Android a cada release publicada no GitHub
+# e anexa o arquivo à própria release.
+#
+# A versão vem da tag: v0.3.1 → versionName 0.3.1 e versionCode 301
+# (maior × 10000 + menor × 100 + correção). Tags fora desse formato usam o
+# número da execução como versionCode.
+name: APK Android
+
+on:
+  release:
+    types: [published]
+  # Permite rodar à mão para uma tag já existente (Actions → APK Android → Run workflow).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (ex.: v0.3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Versão a partir da tag
+        id: version
+        run: |
+          name="${TAG#v}"
+          if [[ "$name" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            code=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
+          else
+            code=$(( 100000 + GITHUB_RUN_NUMBER ))
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "versionName=$name versionCode=$code"
+
+      # O SDK do runner já tem as licenças aceitas; o AGP baixa a plataforma 37.1 se faltar.
+      - name: Compilar e testar
+        working-directory: android
+        run: >
+          ./gradlew --no-daemon
+          :app:testReleaseUnitTest :app:assembleRelease
+          -Ppdsl.versionName=${{ steps.version.outputs.name }}
+          -Ppdsl.versionCode=${{ steps.version.outputs.code }}
+
+      - name: Anexar o APK à release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="pdsl-leitor-${{ steps.version.outputs.name }}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+          sha256sum "$apk" > "$apk.sha256"
+          gh release upload "$TAG" "$apk" "$apk.sha256" --clobber --repo "$GITHUB_REPOSITORY"

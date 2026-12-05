@@ -18,16 +18,29 @@ android {
         // Android 12+: Material You (cores dinâmicas), ImageDecoder com AVIF, splash screen nativa.
         minSdk = 31
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.2.0"
+        // O workflow de release passa a versão pela tag (ex.: v0.3.1 → 0.3.1 e 301).
+        versionCode = providers.gradleProperty("pdsl.versionCode").orNull?.toInt() ?: 2
+        versionName = providers.gradleProperty("pdsl.versionName").orNull ?: "0.2.0"
+    }
+
+    signingConfigs {
+        // ATENÇÃO: chave e senhas ficam no repositório público por decisão do projeto, para o
+        // workflow de release não precisar de Secrets. Qualquer pessoa pode assinar um APK
+        // que o Android aceita como atualização deste app. Para distribuir de verdade, troque
+        // por uma chave guardada em Secrets do GitHub.
+        create("release") {
+            storeFile = file("release.keystore")
+            storePassword = "CDyWaU8GO8aFyK40VJv5MHROl64x"
+            keyAlias = "pdsl"
+            keyPassword = "CDyWaU8GO8aFyK40VJv5MHROl64x"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Assinado com a chave de debug para facilitar a instalação na demonstração.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

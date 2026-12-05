@@ -46,6 +46,18 @@ cd android
 
 Ou abra a pasta `android/` no Android Studio e use **Run**.
 
+## APK de release automático
+
+O workflow [`.github/workflows/android-release.yml`](../.github/workflows/android-release.yml) roda a cada release
+publicada no GitHub: compila, roda os testes, assina com `app/release.keystore` e anexa
+`pdsl-leitor-<versão>.apk` (e o `.sha256`) à release. A versão vem da tag: `v0.3.1` vira
+`versionName` 0.3.1 e `versionCode` 301. Para gerar o APK de uma tag antiga, use "Run workflow" na aba Actions.
+
+> **Atenção:** a chave de assinatura e as senhas estão no repositório, que é público. Qualquer pessoa pode
+> assinar um APK que o Android aceita como atualização deste app. Foi uma escolha consciente para a
+> demonstração; para distribuir o app de verdade, gere outra chave e guarde-a nos Secrets do GitHub.
+> APKs de release antigos (assinados com a chave de debug) precisam ser desinstalados antes de instalar o novo.
+
 ## Testar com o servidor de referência
 
 1. Suba o servidor com o `docker compose` da pasta `server/` (porta 8080).
