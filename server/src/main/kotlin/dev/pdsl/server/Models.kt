@@ -13,7 +13,15 @@ data class Discovery(
     val auth: AuthInfo,
     val formats: List<String>,
     val features: List<String>,
+    val search: SearchInfo? = null,
+    val limits: Limits? = null,
 )
+
+@Serializable
+data class SearchInfo(val filters: List<String>, val sort: List<String>)
+
+@Serializable
+data class Limits(val pageSize: Int, val annotationNote: Int, val annotationText: Int)
 
 @Serializable
 data class AuthInfo(val methods: List<String>, val registration: String)
@@ -55,7 +63,7 @@ data class DeviceList(val sessions: List<DeviceDto>)
 data class NavLink(val title: String, val href: String, val count: Int? = null)
 
 @Serializable
-data class PageInfo(val size: Int, val next: String?)
+data class PageInfo(val size: Int, val next: String?, val total: Int? = null)
 
 @Serializable
 data class Feed(
@@ -70,7 +78,7 @@ data class Feed(
 data class Author(val name: String, val role: String? = null)
 
 @Serializable
-data class SeriesDto(val name: String, val position: Double? = null)
+data class SeriesDto(val id: String?, val name: String, val position: Double? = null)
 
 @Serializable
 data class Identifier(val scheme: String, val value: String)
@@ -146,8 +154,48 @@ data class ProgressList(
     val progress: List<ProgressDto>,
     /** Server extension: progress deleted since `since`, so offline devices learn about "ler de novo". */
     val deleted: List<ProgressDeletion>,
+    val until: String,
     val page: PageInfo,
 )
+
+@Serializable
+data class SeriesFullDto(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+    val authors: List<Author> = emptyList(),
+    val language: String? = null,
+    val status: String? = null,
+    val totalVolumes: Int? = null,
+    val publicationCount: Int,
+    val identifiers: List<Identifier> = emptyList(),
+    val cover: CoverDto? = null,
+    val addedAt: String,
+    val updatedAt: String,
+)
+
+@Serializable
+data class SeriesList(val series: List<SeriesFullDto>, val page: PageInfo)
+
+@Serializable
+data class NewPart(val fileId: String, val mediaType: String, val part: PartDto)
+
+@Serializable
+data class ChangeDto(
+    val id: String,
+    val at: String,
+    val type: String,
+    val publication: PublicationDto? = null,
+    val fields: List<String>? = null,
+    val newParts: List<NewPart>? = null,
+    val publicationId: String? = null,
+)
+
+@Serializable
+data class ChangeList(val changes: List<ChangeDto>, val until: String, val page: PageInfo)
+
+@Serializable
+data class AnnotationList(val annotations: List<kotlinx.serialization.json.JsonObject>, val until: String? = null, val page: PageInfo)
 
 object MediaTypes {
     const val EPUB = "application/epub+zip"

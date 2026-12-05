@@ -27,23 +27,25 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import java.util.Base64
 
 const val API_PATH = "/api/v0"
-const val PROTOCOL_VERSION = "0.1"
+const val PROTOCOL_VERSION = "0.2"
+
+val FEATURES = listOf("search", "progress", "events", "annotations", "series", "catalog-events")
+val SEARCH_FILTERS = listOf("q", "author", "series", "seriesId", "language", "format", "identifier")
+val SEARCH_SORTS = listOf("relevance", "title", "added", "published", "series")
 
 /** Everything the routes need. */
 class Services(
@@ -53,6 +55,8 @@ class Services(
     val library: Library,
     val progress: ProgressStore,
     val events: EventHub,
+    val annotations: AnnotationStore,
+    val changes: CatalogChanges,
     val loginLimiter: LoginLimiter = LoginLimiter(),
 )
 
@@ -84,39 +88,87 @@ private suspend inline fun <reified T> ApplicationCall.respondJson(value: T, sta
     respondText(json.encodeToString(kotlinx.serialization.serializer<T>(), value), ContentType.Application.Json, status)
 }
 
-// ---- pagination (spec 4.2): opaque cursor = base64url("o:<offset>")
+// ---- pagination (spec 4.2)
 
-private data class Paging(val offset: Int, val size: Int)
+fun invalidCursor() = ProblemException(HttpStatusCode.BadRequest, "invalid-cursor", "Cursor inválido", "Recomece da primeira página.")
 
-private fun ApplicationCall.paging(): Paging {
-    val size = (request.queryParameters["size"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
-    val offset = request.queryParameters["cursor"]?.let { c ->
-        runCatching { String(Base64.getUrlDecoder().decode(c)).removePrefix("o:").toInt() }.getOrNull()
-            ?: throw badRequest("Cursor inválido.")
-    } ?: 0
-    return Paging(offset.coerceAtLeast(0), size)
+/** Hash of the request's filters (all parameters except cursor and size), so a cursor only works for its own query. */
+private fun ApplicationCall.queryHash(path: String): String {
+    val params = request.queryParameters.entries().filter { it.key != "cursor" && it.key != "size" && it.key != "until" }
+        .flatMap { e -> e.value.map { e.key to it } }.sortedWith(compareBy({ it.first }, { it.second }))
+    return sha256Hex(path + "?" + params.joinToString("&") { "${it.first}=${it.second}" }).take(16)
 }
 
-private fun cursor(offset: Int) = Base64.getUrlEncoder().withoutPadding().encodeToString("o:$offset".toByteArray())
-
-/** Builds page.next keeping the current query parameters (except cursor). */
-private fun ApplicationCall.nextHref(path: String, p: Paging, hasMore: Boolean): String? {
-    if (!hasMore) return null
-    val params = request.queryParameters.entries()
-        .filter { it.key != "cursor" && it.key != "size" }
-        .flatMap { e -> e.value.map { e.key to it } } + listOf("cursor" to cursor(p.offset + p.size), "size" to p.size.toString())
-    return path + "?" + params.joinToString("&") { (k, v) -> k.encodeURLParameter() + "=" + v.encodeURLParameter() }
+private fun ApplicationCall.pageRequest(path: String): PageRequest {
+    val sizeText = request.queryParameters["size"]
+    val size = if (sizeText == null) Cursors.DEFAULT_SIZE else {
+        val n = sizeText.toIntOrNull() ?: throw badRequest("size deve ser um inteiro a partir de 1.")
+        if (n < 1) throw badRequest("size deve ser um inteiro a partir de 1.")
+        minOf(n, Cursors.MAX_SIZE)
+    }
+    val hash = queryHash(path)
+    val after = request.queryParameters["cursor"]?.let {
+        try {
+            Cursors.decode(it, hash)
+        } catch (_: InvalidCursor) {
+            throw invalidCursor()
+        }
+    }
+    return PageRequest(size, after, hash)
 }
 
-private fun ApplicationCall.feed(id: String, title: String, path: String, p: Paging, rows: List<Pub>, nav: List<NavLink> = emptyList()) = Feed(
+/** page.next keeping every filter of the original request (spec 4.2). [extra] adds parameters such as `until`. */
+private fun ApplicationCall.pageInfo(path: String, req: PageRequest, page: Page<*>, extra: Map<String, String> = emptyMap()): PageInfo {
+    val next = page.nextKeys?.let { keys ->
+        val params = request.queryParameters.entries()
+            .filter { it.key != "cursor" && it.key != "size" && it.key !in extra }
+            .flatMap { e -> e.value.map { e.key to it } } + extra.toList() +
+            listOf("cursor" to Cursors.encode(keys, req.queryHash), "size" to req.size.toString())
+        path + "?" + params.joinToString("&") { (k, v) -> k.encodeURLParameter() + "=" + v.encodeURLParameter() }
+    }
+    return PageInfo(req.size, next, page.total)
+}
+
+/** Runs a keyset query, turning a malformed cursor into the protocol error. */
+private inline fun <T> paged(block: () -> T): T = try {
+    block()
+} catch (_: InvalidCursor) {
+    throw invalidCursor()
+}
+
+private fun ApplicationCall.feed(id: String, title: String, path: String, req: PageRequest, page: Page<Pub>) = Feed(
     id = id,
     title = title,
-    navigation = nav,
-    publications = rows.take(p.size).map { it.dto(full = false) },
-    page = PageInfo(p.size, nextHref(path, p, rows.size > p.size)),
+    navigation = emptyList(),
+    publications = page.items.map { it.dto(full = false) },
+    page = pageInfo(path, req, page),
 )
 
-private fun navFeed(id: String, title: String, nav: List<NavLink>) = Feed(id, title, nav, emptyList(), PageInfo(nav.size, null))
+private fun navFeed(id: String, title: String, nav: List<NavLink>) = Feed(id, title, nav, emptyList(), PageInfo(nav.size, null, nav.size))
+
+/**
+ * Incremental lists (spec 4.2.1): `until` is fixed on the first page and carried by page.next, so every page of one
+ * query covers the same window. A `since` older than the retained history gets 410.
+ */
+private data class Window(val since: Long?, val until: Long)
+
+private fun ApplicationCall.window(s: Services, req: PageRequest): Window {
+    val since = request.queryParameters["since"]?.takeIf { it.isNotEmpty() }?.let {
+        parseTime(it) ?: throw badRequest("Parâmetro since não é uma data RFC 3339.")
+    }
+    val until = if (req.after != null) {
+        request.queryParameters["until"]?.let(::parseTime) ?: throw invalidCursor()
+    } else s.db.tx { ServerClock.until() }
+    if (since != null && since < s.changes.horizon()) {
+        throw ProblemException(
+            HttpStatusCode.Gone, "since-too-old", "Histórico descartado",
+            "O servidor não guarda mais mudanças dessa época. Faça a sincronização completa (sem since).",
+        )
+    }
+    return Window(since, until)
+}
+
+private fun ApplicationCall.multi(name: String) = request.queryParameters.getAll(name).orEmpty().filter { it.isNotBlank() }
 
 fun Route.wellKnown(s: Services) {
     get("/.well-known/pdsl") {
@@ -127,7 +179,9 @@ fun Route.wellKnown(s: Services) {
                 api = call.baseUrl(s.config) + API_PATH,
                 auth = AuthInfo(listOf("password"), s.accounts.registration),
                 formats = MediaTypes.ALL,
-                features = listOf("search", "progress", "events"),
+                features = FEATURES,
+                search = SearchInfo(SEARCH_FILTERS, SEARCH_SORTS),
+                limits = Limits(Cursors.MAX_SIZE, AnnotationStore.NOTE_LIMIT, AnnotationStore.TEXT_LIMIT),
             ),
         )
     }
@@ -210,55 +264,74 @@ fun Route.api(s: Services) = route(API_PATH) {
             add(NavLink("Adicionados recentemente", "/catalog/recent"))
             add(NavLink("Continuar lendo", "/catalog/reading"))
             s.library.collections().forEach { add(NavLink(it.title, "/catalog/collections/${it.slug.encodeURLParameter()}", it.count)) }
+            add(NavLink("Séries", "/catalog/series"))
             add(NavLink("Por autor", "/catalog/authors"))
-            add(NavLink("Por série", "/catalog/series"))
         }
-        call.respondJson(Feed("root", s.accounts.serverName, nav, emptyList(), PageInfo(50, null)))
+        call.respondJson(Feed("root", s.accounts.serverName, nav, emptyList(), PageInfo(nav.size, null, nav.size)))
     }
 
     get("/catalog/recent") {
         call.requireAuth(s)
-        val p = call.paging()
-        call.respondJson(call.feed("recent", "Adicionados recentemente", "/catalog/recent", p, s.library.recent(p.offset, p.size)))
+        val req = call.pageRequest("/catalog/recent")
+        val page = paged { s.library.recent(req) }
+        call.respondJson(call.feed("recent", "Adicionados recentemente", "/catalog/recent", req, page))
     }
 
     get("/catalog/reading") {
         val me = call.requireAuth(s)
-        val p = call.paging()
-        call.respondJson(call.feed("reading", "Continuar lendo", "/catalog/reading", p, s.library.reading(me.user.id, p.offset, p.size)))
+        val req = call.pageRequest("/catalog/reading")
+        val page = paged { s.library.reading(me.user.id, req) }
+        call.respondJson(call.feed("reading", "Continuar lendo", "/catalog/reading", req, page))
     }
 
     get("/catalog/collections/{slug}") {
         call.requireAuth(s)
         val c = s.library.collectionBySlug(call.parameters["slug"]!!) ?: throw notFound("Coleção inexistente.")
-        val p = call.paging()
         val path = "/catalog/collections/${c.slug.encodeURLParameter()}"
-        call.respondJson(call.feed("collection:${c.slug}", c.title, path, p, s.library.inCollection(c.id, p.offset, p.size)))
+        val req = call.pageRequest(path)
+        val page = paged { s.library.inCollection(c.id, req) }
+        call.respondJson(call.feed("collection:${c.slug}", c.title, path, req, page))
     }
 
     get("/catalog/authors") {
         call.requireAuth(s)
-        val nav = s.library.authors().map { (name, n) -> NavLink(name, "/catalog/search?author=${name.encodeURLParameter()}", n) }
+        val nav = s.library.authors().map { (name, n) -> NavLink(name, "/catalog/search?author=${name.encodeURLParameter()}&sort=series", n) }
         call.respondJson(navFeed("authors", "Por autor", nav))
     }
 
     get("/catalog/series") {
         call.requireAuth(s)
-        val nav = s.library.series().map { (name, n) -> NavLink(name, "/catalog/search?series=${name.encodeURLParameter()}", n) }
-        call.respondJson(navFeed("series", "Por série", nav))
+        val nav = s.library.allSeries().map { NavLink(it.name, "/series/${it.id}/publications", it.publicationCount) }
+        call.respondJson(navFeed("series", "Séries", nav))
     }
 
     get("/catalog/search") {
         call.requireAuth(s)
         val q = call.request.queryParameters
-        val p = call.paging()
-        val rows = s.library.search(q["q"], q["author"], q["series"], q["language"], q["format"], p.offset, p.size)
+        val sort = q["sort"]?.takeIf { it.isNotEmpty() }
+        if (sort != null && sort !in SEARCH_SORTS) throw badRequest("sort desconhecido: $sort. Use ${SEARCH_SORTS.joinToString(", ")}.")
+        val req = call.pageRequest("/catalog/search")
+        val sq = SearchQuery(
+            q = q["q"], authors = call.multi("author"), series = call.multi("series"), seriesIds = call.multi("seriesId"),
+            languages = call.multi("language"), formats = call.multi("format"), identifiers = call.multi("identifier"), sort = sort,
+        )
+        val page = paged { withContext(Dispatchers.IO) { s.library.search(sq, req) } }
         val title = when {
-            !q["author"].isNullOrBlank() -> q["author"]!!
-            !q["series"].isNullOrBlank() -> q["series"]!!
-            else -> "Busca: ${q["q"].orEmpty()}"
+            sq.authors.size == 1 && sq.q.isNullOrBlank() -> sq.authors.single()
+            sq.series.size == 1 && sq.q.isNullOrBlank() -> sq.series.single()
+            !sq.q.isNullOrBlank() -> "Busca: ${sq.q}"
+            else -> "Busca"
         }
-        call.respondJson(call.feed("search", title, "/catalog/search", p, rows))
+        call.respondJson(call.feed("search", title, "/catalog/search", req, page))
+    }
+
+    get("/catalog/changes") {
+        call.requireAuth(s)
+        val req = call.pageRequest("/catalog/changes")
+        val w = call.window(s, req)
+        val page = paged { s.changes.list(w.since, w.until, req) }
+        val body = ChangeList(page.items, formatTime(w.until), call.pageInfo("/catalog/changes", req, page, mapOf("until" to formatTime(w.until))))
+        call.respondText(omitNullsKeepPage(jsonOmitNulls.encodeToJsonElement(ChangeList.serializer(), body).jsonObject, body.page), ContentType.Application.Json)
     }
 
     get("/publications/{id}") {
@@ -273,6 +346,42 @@ fun Route.api(s: Services) = route(API_PATH) {
         val thumb = call.request.queryParameters["size"] == "thumb"
         val f = s.library.coverFile(pub.id, thumb)
         if (!pub.hasCover || !f.exists()) throw notFound("Publicação sem capa.")
+        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+        call.respondFile(f)
+    }
+
+    // ------------------------------------------------------------ series (4.9)
+
+    get("/series") {
+        call.requireAuth(s)
+        val q = call.request.queryParameters
+        val sort = q["sort"]?.takeIf { it.isNotEmpty() }
+        if (sort != null && sort !in listOf("name", "updated")) throw badRequest("sort desconhecido: $sort. Use name ou updated.")
+        val req = call.pageRequest("/series")
+        val page = paged { s.library.listSeries(q["q"], call.multi("identifier"), call.multi("language"), sort, req) }
+        call.respondJson(SeriesList(page.items.map { it.dto() }, call.pageInfo("/series", req, page)))
+    }
+
+    get("/series/{id}") {
+        call.requireAuth(s)
+        val ser = s.library.series(call.parameters["id"]!!) ?: throw notFound("Série inexistente.")
+        call.respondJson(ser.dto())
+    }
+
+    get("/series/{id}/publications") {
+        call.requireAuth(s)
+        val ser = s.library.series(call.parameters["id"]!!) ?: throw notFound("Série inexistente.")
+        val path = "/series/${ser.id}/publications"
+        val req = call.pageRequest(path)
+        val page = paged { s.library.inSeries(ser.id, req) }
+        call.respondJson(call.feed("series:${ser.id}", ser.name, path, req, page))
+    }
+
+    get("/series/{id}/cover") {
+        call.requireAuth(s)
+        val id = call.parameters["id"]!!
+        s.library.series(id) ?: throw notFound("Série inexistente.")
+        val f = s.library.seriesCover(id, call.request.queryParameters["size"] == "thumb") ?: throw notFound("Série sem capa.")
         call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
         call.respondFile(f)
     }
@@ -299,12 +408,16 @@ fun Route.api(s: Services) = route(API_PATH) {
 
     get("/progress") {
         val me = call.requireAuth(s)
-        val sinceText = call.request.queryParameters["since"]
-        val since = sinceText?.let { parseTime(it) ?: throw badRequest("Parâmetro since não é uma data RFC 3339.") }
-        val p = call.paging()
-        val rows = s.progress.since(me.user.id, since, p.offset, p.size)
-        val deleted = if (p.offset == 0) s.progress.deletionsSince(me.user.id, since) else emptyList()
-        call.respondJson(ProgressList(rows.take(p.size).map { it.dto() }, deleted, PageInfo(p.size, call.nextHref("/progress", p, rows.size > p.size))))
+        val req = call.pageRequest("/progress")
+        val w = call.window(s, req)
+        val page = paged { s.progress.list(me.user.id, w.since, w.until, req) }
+        val deleted = if (w.since != null && req.after == null) s.progress.deletionsSince(me.user.id, w.since, w.until) else emptyList()
+        call.respondJson(
+            ProgressList(
+                page.items.map { it.dto() }, deleted, formatTime(w.until),
+                call.pageInfo("/progress", req, page, mapOf("until" to formatTime(w.until))),
+            ),
+        )
     }
 
     get("/progress/{pubId}") {
@@ -323,10 +436,10 @@ fun Route.api(s: Services) = route(API_PATH) {
         val locator = req.locator ?: throw badRequest("Campo locator obrigatório.")
         validateLocator(locator)
         val readAtRaw = parseTime(req.readAt ?: throw badRequest("Campo readAt obrigatório.")) ?: throw badRequest("readAt não é uma data RFC 3339.")
-        val received = nowMs()
+        val now = nowMs()
         // Spec 6.4 rule 3: a clock more than 5 minutes ahead must not lock the position.
-        val readAt = if (readAtRaw > received + 5 * 60_000) received else readAtRaw
-        when (val r = s.progress.put(me.user.id, pubId, fileId, req.fileSha256, locator, readAt, me.deviceId, received)) {
+        val readAt = if (readAtRaw > now + 5 * 60_000) now else readAtRaw
+        when (val r = s.progress.put(me.user.id, pubId, fileId, req.fileSha256, locator, readAt, me.deviceId)) {
             is PutResult.Saved -> {
                 s.events.progressUpdated(me.user.id, r.progress)
                 call.respondJson(r.progress.dto())
@@ -342,12 +455,75 @@ fun Route.api(s: Services) = route(API_PATH) {
     delete("/progress/{pubId}") {
         val me = call.requireAuth(s)
         val pubId = call.parameters["pubId"]!!
-        if (!s.progress.delete(me.user.id, pubId, me.deviceId)) throw notFound("Sem progresso para esta publicação.")
-        s.events.progressDeleted(me.user.id, pubId, me.deviceId)
+        val deletedAt = s.progress.delete(me.user.id, pubId, me.deviceId) ?: throw notFound("Sem progresso para esta publicação.")
+        s.events.progressDeleted(me.user.id, pubId, me.deviceId, deletedAt)
         call.respond(HttpStatusCode.NoContent)
     }
 
-    // ------------------------------------------------------------ events (6.8)
+    // ------------------------------------------------------------ annotations (7)
+
+    put("/annotations/{id}") {
+        val me = call.requireAuth(s)
+        val id = call.parameters["id"]!!
+        val raw = try {
+            json.parseToJsonElement(call.receiveText()) as? JsonObject ?: throw badRequest("O corpo deve ser um objeto JSON.")
+        } catch (e: ProblemException) {
+            throw e
+        } catch (e: Exception) {
+            throw badRequest("JSON inválido: ${e.message?.lineSequence()?.firstOrNull()}")
+        }
+        val pubId = (raw["publicationId"] as? JsonPrimitive)?.contentOrNull
+        val existing = s.annotations.get(me.user.id, id)
+        val pub = pubId?.let { s.library.get(it) }
+        var body = AnnotationStore.normalize(id, raw, pub?.let { p -> { fileId: String -> p.files.any { it.id == fileId } } })
+        if (existing != null && existing.publicationId != pubId) throw badRequest("publicationId não pode mudar depois de criada.")
+        if (pub == null && existing == null) throw notFound("Publicação inexistente.")
+        val now = nowMs()
+        var updatedAt = parseTime((body["updatedAt"] as JsonPrimitive).content)!!
+        if (updatedAt > now + 5 * 60_000) {
+            updatedAt = now
+            body = JsonObject(body + ("updatedAt" to JsonPrimitive(formatTime(now))))
+        }
+        when (val r = s.annotations.put(me.user.id, id, body, updatedAt, me.deviceId)) {
+            is AnnotationStore.PutResult.Created -> {
+                s.events.annotationUpdated(me.user.id, r.rec)
+                call.respondText(r.rec.dto().toString(), ContentType.Application.Json, HttpStatusCode.Created)
+            }
+            is AnnotationStore.PutResult.Updated -> {
+                s.events.annotationUpdated(me.user.id, r.rec)
+                call.respondText(r.rec.dto().toString(), ContentType.Application.Json)
+            }
+            is AnnotationStore.PutResult.Unchanged -> call.respondText(r.rec.dto().toString(), ContentType.Application.Json)
+            is AnnotationStore.PutResult.Stale -> throw ProblemException(
+                HttpStatusCode.Conflict, "stale-annotation", "Existe uma versão mais recente",
+                "Outro dispositivo alterou esta anotação depois desta versão.",
+                extra = mapOf("current" to r.current.dto()),
+            )
+        }
+    }
+
+    get("/annotations/{id}") {
+        val me = call.requireAuth(s)
+        val rec = s.annotations.get(me.user.id, call.parameters["id"]!!) ?: throw notFound("Anotação inexistente.")
+        call.respondText(rec.dto().toString(), ContentType.Application.Json)
+    }
+
+    get("/annotations") {
+        val me = call.requireAuth(s)
+        val req = call.pageRequest("/annotations")
+        val w = call.window(s, req)
+        val pubId = call.request.queryParameters["publicationId"]?.takeIf { it.isNotEmpty() }
+        val readingOrder = pubId != null && w.since == null
+        val page = paged { s.annotations.list(me.user.id, pubId, w.since, w.until, req) }
+        val body = AnnotationList(
+            page.items.map { it.dto() },
+            if (readingOrder) null else formatTime(w.until),
+            call.pageInfo("/annotations", req, page, if (readingOrder) emptyMap() else mapOf("until" to formatTime(w.until))),
+        )
+        call.respondText(omitNullsKeepPage(jsonOmitNulls.encodeToJsonElement(AnnotationList.serializer(), body).jsonObject, body.page), ContentType.Application.Json)
+    }
+
+    // ------------------------------------------------------------ events (8)
 
     webSocket("/events") {
         val headerToken = call.bearer()
@@ -356,40 +532,52 @@ fun Route.api(s: Services) = route(API_PATH) {
             close(CloseReason(EventHub.UNAUTHORIZED, "token inválido"))
             return@webSocket
         }
+        var requestedTopics: List<String>? = null
         if (principal == null) {
             val first = withTimeoutOrNull(10_000) { incoming.receiveCatching().getOrNull() }
-            val token = (first as? Frame.Text)?.let { frame ->
-                runCatching {
-                    val obj = json.parseToJsonElement(frame.readText()).jsonObject
-                    if (obj["type"]?.jsonPrimitive?.contentOrNull == "auth") obj["token"]?.jsonPrimitive?.contentOrNull else null
-                }.getOrNull()
+            val auth = (first as? Frame.Text)?.let { frame ->
+                runCatching { json.parseToJsonElement(frame.readText()).jsonObject }.getOrNull()?.takeIf {
+                    it["type"]?.jsonPrimitive?.contentOrNull == "auth"
+                }
             }
-            principal = token?.let { s.accounts.authenticate(it) }
+            principal = auth?.get("token")?.jsonPrimitive?.contentOrNull?.let { s.accounts.authenticate(it) }
             if (principal == null) {
                 close(CloseReason(EventHub.UNAUTHORIZED, "não autenticado"))
                 return@webSocket
             }
+            requestedTopics = topicsOf(auth!!["topics"])
         }
-        val handle = s.events.register(principal.user.id, principal.deviceId, this)
+        val conn = s.events.register(principal.user.id, principal.deviceId, this)
+        requestedTopics?.let { conn.topics = it.toSet() }
         try {
-            send(
-                Frame.Text(
-                    buildJsonObject {
-                        put("type", "ready")
-                        put("deviceId", principal.deviceId)
-                        put("serverTime", formatTime(nowMs()))
-                    }.toString(),
-                ),
-            )
-            // The channel is notify-only; client messages (other than a redundant auth) are ignored.
-            incoming.consumeEach { }
+            send(Frame.Text(EventHub.readyMessage(conn).toString()))
+            for (frame in incoming) {
+                val msg = (frame as? Frame.Text)?.let { runCatching { json.parseToJsonElement(it.readText()).jsonObject }.getOrNull() } ?: continue
+                when (msg["type"]?.jsonPrimitive?.contentOrNull) {
+                    "subscribe" -> {
+                        conn.topics = topicsOf(msg["topics"])?.toSet() ?: emptySet()
+                        send(Frame.Text(EventHub.readyMessage(conn).toString()))
+                    }
+                    else -> {} // auth repeated or unknown: ignored (spec 8.9)
+                }
+            }
         } finally {
-            s.events.unregister(handle)
+            s.events.unregister(conn)
         }
     }
 }
 
-private fun validateLocator(loc: JsonObject) {
+/** Objects encoded without nulls still need `page.next: null` (spec 4.2). */
+private fun omitNullsKeepPage(obj: JsonObject, page: PageInfo): String =
+    JsonObject(obj + ("page" to json.encodeToJsonElement(PageInfo.serializer(), page))).toString()
+
+/** Known topics from a JSON array; unknown ones are dropped (spec 8.3). Null when the field is absent. */
+private fun topicsOf(el: kotlinx.serialization.json.JsonElement?): List<String>? {
+    val arr = el as? JsonArray ?: return null
+    return arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.filter { it in EventHub.ALL_TOPICS }.distinct()
+}
+
+fun validateLocator(loc: JsonObject) {
     fun num(key: String) = (loc[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
     fun int(key: String) = (loc[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
     val type = (loc["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw badRequest("locator.type obrigatório.")

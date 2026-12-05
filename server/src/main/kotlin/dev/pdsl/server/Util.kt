@@ -129,3 +129,42 @@ fun formatNumber(n: Double?): String = when {
     n == Math.floor(n) && !n.isInfinite() -> n.toLong().toString()
     else -> n.toString()
 }
+
+/** Lowercase, accent-free form used for case- and accent-insensitive comparisons (spec 4.3). */
+fun fold(text: String?): String = if (text == null) "" else
+    java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "").lowercase().trim()
+
+/** Sort key for natural order ("Vol 2" before "Vol 10"), case- and accent-insensitive. */
+fun naturalKey(text: String?): String =
+    Regex("\\d+").replace(fold(text)) { m -> m.value.trimStart('0').ifEmpty { "0" }.padStart(12, '0') }
+
+/**
+ * Server clock for incremental lists (spec 4.2.1). Timestamps handed out are strictly increasing, and a list read at
+ * time t reports `until = t - 1`, so anything written after the response gets a larger timestamp.
+ */
+object ServerClock {
+    private var last = 0L
+
+    @Synchronized
+    fun next(): Long {
+        val now = System.currentTimeMillis()
+        last = if (now > last) now else last + 1
+        return last
+    }
+
+    /** `until` for a read happening now: every timestamp already handed out is <= it, every later one is > it. */
+    @Synchronized
+    fun until(): Long {
+        val now = System.currentTimeMillis()
+        // Make sure the next write is strictly after the value we return.
+        if (last < now) last = now
+        return last
+    }
+}
+
+/** Same as [json] but omits null fields, for objects whose fields are "present only in …" (e.g. catalog changes). */
+val jsonOmitNulls = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+    encodeDefaults = true
+}

@@ -52,4 +52,6 @@ application {
 
 tasks.test {
     useJUnitPlatform()
+    // File names with accents (import folder) need a UTF-8 locale for the JVM.
+    environment("LANG", "C.UTF-8")
 }
