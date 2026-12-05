@@ -1,6 +1,6 @@
 # Servidor de referência PDSL
 
-Implementação em Kotlin (Ktor + SQLite) da [especificação PDSL 0.1](../SPEC.md). Serve o catálogo, distribui EPUB, PDF, CBZ e CBR, sincroniza a posição de leitura entre dispositivos e traz uma interface web de administração para gerenciar o acervo e as contas.
+Implementação em Kotlin (Ktor + SQLite) da [especificação PDSL 0.2](../SPEC.md). Serve o catálogo, distribui EPUB, PDF, CBZ e CBR, sincroniza a posição de leitura entre dispositivos e traz uma interface web de administração para gerenciar o acervo e as contas.
 
 ## Subir com Docker Compose
 
@@ -8,6 +8,17 @@ Implementação em Kotlin (Ktor + SQLite) da [especificação PDSL 0.1](../SPEC.
 cd server
 docker compose up -d
 ```
+
+O Compose baixa a imagem `ghcr.io/leticia-antonini/pdsl-server`, publicada automaticamente a cada release do repositório (para `linux/amd64` e `linux/arm64`, como um Raspberry Pi 4 ou 5).
+
+| Tag | Conteúdo |
+|---|---|
+| `latest` | Última release estável. |
+| `0.2.0`, `0.2`… | Uma versão específica, ou a última correção de uma versão. |
+
+- Atualizar: `docker compose pull && docker compose up -d`. O banco de uma versão anterior é migrado sozinho na subida; faça backup de `data/` antes.
+- Fixar uma versão: `PDSL_VERSION=0.2 docker compose up -d` (ou ponha `PDSL_VERSION=0.2` num arquivo `.env` ao lado do compose).
+- Compilar do código local em vez de baixar: `docker compose up -d --build`.
 
 Abra `http://localhost:8080/admin`. No primeiro acesso a tela pede para criar a conta de administrador (ela também entra no app de leitura). No app, informe o endereço `http://IP-DO-SERVIDOR:8080`.
 

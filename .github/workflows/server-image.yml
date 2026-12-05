@@ -1,0 +1,59 @@
+# Publica a imagem Docker do servidor no GitHub Container Registry a cada release.
+#   ghcr.io/leticia-antonini/pdsl-server:<versão>  (ex.: release v0.2.0 -> 0.2.0 e 0.2)
+#   ghcr.io/leticia-antonini/pdsl-server:latest     (só releases que não são pré-release)
+name: Imagem do servidor
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: server-image-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/pdsl-server
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=${{ !github.event.release.prerelease }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=tag
+          labels: |
+            org.opencontainers.image.title=PDSL server
+            org.opencontainers.image.description=Servidor de referência do PDSL (Protocolo de Distribuição e Sincronização de Leitura)
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

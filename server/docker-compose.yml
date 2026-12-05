@@ -1,10 +1,14 @@
 # Servidor PDSL self-hosted.
 #   docker compose up -d
 # Depois abra http://localhost:8080/admin para criar a conta de administrador.
+#
+# Usa a imagem publicada a cada release. Para fixar uma versão, defina PDSL_VERSION (ex.: 0.2.0).
+# Atualizar: docker compose pull && docker compose up -d
+# Compilar a partir do código local em vez de baixar: docker compose up -d --build
 services:
   pdsl:
+    image: ghcr.io/leticia-antonini/pdsl-server:${PDSL_VERSION:-latest}
     build: .
-    image: pdsl-server:latest
     container_name: pdsl
     restart: unless-stopped
     ports:

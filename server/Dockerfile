@@ -1,5 +1,7 @@
 # ---- build
-FROM eclipse-temurin:21-jdk AS build
+# The build output is plain JVM bytecode, so compile on the builder's own platform
+# (fast) even when the image targets another one, such as arm64.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
 WORKDIR /src
 COPY gradlew settings.gradle.kts build.gradle.kts ./
 COPY gradle ./gradle
