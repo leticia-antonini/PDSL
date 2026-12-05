@@ -41,8 +41,11 @@ import androidx.compose.ui.unit.dp
 import dev.pdsl.reader.container
 import dev.pdsl.reader.data.ApiException
 import dev.pdsl.reader.data.Discovery
+import dev.pdsl.reader.data.LocalNetwork
 import dev.pdsl.reader.data.Session
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /**
  * Conexão em dois passos: o usuário digita só o endereço do servidor (SPEC 2) e depois
@@ -50,8 +53,10 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun ConnectScreen() {
-    val container = LocalContext.current.container
+    val context = LocalContext.current
+    val container = context.container
     val scope = rememberCoroutineScope()
+    val localNetwork = rememberLocalNetworkRequester()
     var address by remember { mutableStateOf(container.sessions.lastServerUrl ?: "") }
     var discovered by remember { mutableStateOf<Pair<String, Discovery>?>(null) }
     var username by remember { mutableStateOf("") }
@@ -65,6 +70,15 @@ fun ConnectScreen() {
         busy = true
         error = null
         scope.launch {
+            // Android 17: servidor na rede local exige a permissão ACCESS_LOCAL_NETWORK.
+            if (LocalNetwork.needsPermission(context, address)) {
+                val granted = suspendCancellableCoroutine { cont -> localNetwork.request { cont.resume(it) } }
+                if (!granted) {
+                    error = "Sem a permissão de rede local não é possível conectar a este servidor."
+                    busy = false
+                    return@launch
+                }
+            }
             try {
                 val result = container.api.discover(address)
                 if (!result.second.auth.methods.contains("password")) {

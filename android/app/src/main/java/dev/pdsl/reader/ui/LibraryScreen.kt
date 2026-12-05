@@ -2,6 +2,7 @@ package dev.pdsl.reader.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -43,12 +45,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pdsl.reader.container
 import dev.pdsl.reader.data.EventsStatus
+import dev.pdsl.reader.data.LocalNetwork
 import dev.pdsl.reader.data.Feed
 import dev.pdsl.reader.data.Publication
 import kotlinx.coroutines.async
@@ -67,7 +72,19 @@ fun LibraryScreen(
     val container = LocalContext.current.container
     val session by container.sessions.session.collectAsStateWithLifecycle()
     val eventsStatus by container.events.status.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+
+    // Android 17: a permissão de rede local pode ter sido negada ou revogada nas configurações.
+    val context = LocalContext.current
+    val localNetwork = rememberLocalNetworkRequester()
+    var needsLocalNetwork by remember { mutableStateOf(false) }
+    var reload by remember { mutableIntStateOf(0) }
+    LifecycleResumeEffect(session?.api) {
+        val api = session?.api
+        val job = scope.launch { needsLocalNetwork = api != null && LocalNetwork.needsPermission(context, api) }
+        onPauseOrDispose { job.cancel() }
+    }
 
     Scaffold(
         topBar = {
@@ -94,11 +111,36 @@ fun LibraryScreen(
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
-            when (tab) {
-                0 -> HomeTab(onOpenPublication, onOpenFeed)
-                1 -> FeedContent(href = "/catalog", onOpenPublication = onOpenPublication, onOpenFeed = onOpenFeed)
-                else -> DownloadedTab(onOpenPublication)
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            if (needsLocalNetwork) {
+                Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "O app precisa da permissão de rede local para falar com o seu servidor.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            localNetwork.request { granted ->
+                                if (granted) {
+                                    needsLocalNetwork = false
+                                    container.events.stop()
+                                    container.onForeground()
+                                    reload++ // recarrega a aba atual
+                                }
+                            }
+                        }) { Text("Permitir") }
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                androidx.compose.runtime.key(reload) {
+                    when (tab) {
+                        0 -> HomeTab(onOpenPublication, onOpenFeed)
+                        1 -> FeedContent(href = "/catalog", onOpenPublication = onOpenPublication, onOpenFeed = onOpenFeed)
+                        else -> DownloadedTab(onOpenPublication)
+                    }
+                }
             }
         }
     }
