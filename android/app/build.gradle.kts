@@ -34,6 +34,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // Exigido pelo Readium 3.4.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     buildFeatures {
@@ -82,6 +84,8 @@ dependencies {
 
     // CBR (RAR4)
     implementation(libs.junrar)
+
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
 
     testImplementation(libs.junit)
 }

@@ -88,7 +88,8 @@ class EpubReaderActivity : AppCompatActivity() {
 
     private val chromeVisible = MutableStateFlow(true)
     private val pendingRemote = MutableStateFlow<Progress?>(null)
-    private val preferences = MutableStateFlow(EpubPreferences(fontSize = 1.0))
+    private val preferencesStore by lazy { EpubPreferencesStore(this) }
+    private val preferences = MutableStateFlow(EpubPreferences())
     private val progression = MutableStateFlow(0.0)
 
     @OptIn(FlowPreview::class)
@@ -102,6 +103,7 @@ class EpubReaderActivity : AppCompatActivity() {
             return
         }
         session = prepared
+        preferences.value = preferencesStore.load()
         supportFragmentManager.fragmentFactory = EpubNavigatorFactory(session.readium).createFragmentFactory(
             initialLocator = session.initialLocator,
             initialPreferences = preferences.value,
@@ -193,6 +195,7 @@ class EpubReaderActivity : AppCompatActivity() {
     private fun updatePreferences(transform: (EpubPreferences) -> EpubPreferences) {
         preferences.value = transform(preferences.value)
         navigator.submitPreferences(preferences.value)
+        preferencesStore.save(preferences.value)
     }
 
     // ---------------------------------------------------------------- Interface Compose
