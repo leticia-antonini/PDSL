@@ -22,6 +22,11 @@ class UrlsTest {
         assertEquals("http://192.168.0.10:8080/api/v0", PdslApi.resolveApiUrl("http://192.168.0.10:8080", "/api/v0"))
         assertEquals("http://192.168.0.10:8080/api/v0", PdslApi.resolveApiUrl("http://192.168.0.10:8080", "http://localhost:8080/api/v0"))
         assertEquals(api, PdslApi.resolveApiUrl("https://livros.casa.net", "$api/"))
+        // PDSL_PUBLIC_URL sem esquema: herda o esquema digitado em vez de virar caminho relativo.
+        assertEquals(api, PdslApi.resolveApiUrl("https://livros.casa.net", "livros.casa.net/api/v0"))
+        assertEquals("http://192.168.0.10:8080/api/v0", PdslApi.resolveApiUrl("http://192.168.0.10:8080", "192.168.0.10:8080/api/v0"))
+        assertEquals(api, PdslApi.resolveApiUrl("https://livros.casa.net", "//livros.casa.net/api/v0"))
+        assertEquals("https://livros.casa.net/api/v0", PdslApi.resolveApiUrl("https://livros.casa.net", "api/v0"))
         assertEquals("https://livros.casa.net", PdslApi.normalizeServerUrl(" livros.casa.net/ "))
     }
 

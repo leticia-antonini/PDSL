@@ -27,7 +27,13 @@ private val log = LoggerFactory.getLogger("dev.pdsl.server")
 
 fun main() {
     System.setProperty("java.awt.headless", "true")
-    val config = Config.fromEnv()
+    val config = try {
+        Config.fromEnv()
+    } catch (e: IllegalArgumentException) {
+        System.err.println("Configuração inválida: ${e.message}")
+        kotlin.system.exitProcess(2)
+    }
+    config.publicUrl?.let { log.info("Endereço público: {}", it) }
     val services = createServices(config)
     services.changes.start()
     log.info("PDSL {} — dados em {}", PROTOCOL_VERSION, config.dataDir.absolutePath)
