@@ -34,6 +34,12 @@ No gerenciador de arquivos do KOReader, abra o menu da **lupa** → **Biblioteca
 - **Busca:** texto livre e, conforme o que o servidor oferece, autor, idioma, identificador (ex.: `isbn:9788573517897`), formato (EPUB, PDF, quadrinhos) e ordem (relevância, título, adicionados, publicação, série). Os resultados chegam em páginas; *Carregar mais…* busca a próxima.
 - **Séries:** a tela da série mostra os volumes em ordem, a situação e a descrição. Na publicação, *Ver a série* leva até ela.
 - Os livros vão para `PDSL/` dentro da pasta inicial do KOReader (no Kindle, `/mnt/us/documents/PDSL`). Dá para trocar em *Pasta de download*.
+- **Download automático:** ao conectar no Wi-Fi, o plugin baixa os livros do servidor que ainda não estão no aparelho, um por vez, com um aviso no rodapé. Por padrão traz **toda a biblioteca**; em *Baixar ao conectar no Wi-Fi* dá para escolher *Só livros novos e partes novas* (os adicionados depois de escolher a opção, mais partes novas do que já foi baixado) ou *Desligado*, e também *Baixar agora* e *Parar downloads em andamento*.
+  - Só baixa fora da leitura: o download do KOReader trava a tela enquanto dura. Se você abrir um livro, ele para e continua na próxima conexão ou ao voltar para a biblioteca.
+  - De cada publicação vem um formato só: o que você já tiver baixado; senão EPUB, depois CBZ, PDF e CBR. Em mangás por capítulo, todas as partes.
+  - Um livro que você apagar do aparelho não é baixado de novo sozinho (o catálogo e *Baixar* continuam funcionando).
+  - Para quando restariam menos de 300 MB livres.
+  - Publicações com o mesmo título ganham nomes diferentes (`Título (2).cbz`).
 
 Depois disso é só ler normalmente:
 
@@ -46,6 +52,16 @@ Depois disso é só ler normalmente:
 - **Novidades:** com o Wi-Fi ligado, o plugin pergunta ao servidor o que mudou no catálogo (ao conectar, ao abrir o catálogo e de hora em hora). Avisa de partes novas de publicações que você está lendo e de volumes novos de séries que você leu, agrupados. Os avisos ficam em *Novidades*; em *Avisos de novidades* dá para ligar ou desligar cada tipo, incluindo outros livros novos (desligado por padrão).
 
 Se o livro for movido de pasta pelo KOReader, o vínculo com o servidor continua, porque ele também fica guardado no `.sdr` do livro.
+
+### Na biblioteca do KOReader e no SimpleUI
+
+Ao baixar, o plugin grava no livro o título, os autores, a série e o número do volume, o idioma, os assuntos (como etiquetas) e a descrição que estão no servidor, e usa a capa do servidor como capa do livro. Fica no `custom_metadata.lua` e no `cover.jpg` do `.sdr`, os mesmos arquivos de *Informações do livro → editar*. Assim o livro aparece com esses dados no mosaico e na lista do KOReader e em plugins que leem o cache de livros, como o [SimpleUI](https://github.com/doctorhetfield-cmd/simpleui.koplugin): os livros de `PDSL/` entram nas abas Biblioteca, Autores, Séries e Etiquetas dele, sem mudar nada no SimpleUI. Partes de um mangá sem série aparecem como volumes de uma série com o nome da publicação.
+
+- Um campo que você editou no KOReader não é sobrescrito, nem uma capa que você escolheu.
+- Quando a publicação muda no servidor, os dados são atualizados ao abrir o livro.
+- Livros baixados antes desta versão ganham os dados na primeira vez que o plugin carrega. As capas deles, e qualquer atualização geral, vêm em *Biblioteca PDSL → Atualizar dados e capas na biblioteca*.
+- Livros do servidor que ainda não foram baixados não aparecem na Biblioteca do SimpleUI, só no catálogo do plugin.
+- O KOReader só aplica os dados ao ler as informações do livro. Com o plugin *CoverBrowser* (Capas) desligado, a lista mostra o nome do arquivo.
 
 ## Como a posição é traduzida
 

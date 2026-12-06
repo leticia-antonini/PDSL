@@ -33,6 +33,7 @@ function UIManager:setDirty() end
 function UIManager:nextTick(f) f() end
 function UIManager:scheduleIn(s, f) K.scheduled[f] = s end
 function UIManager:unschedule(f) K.scheduled[f] = nil end
+function UIManager:broadcastEvent(ev) table.insert(K.events, ev) end
 
 local settings_store = {}
 local LuaSettings = {}
@@ -47,6 +48,65 @@ function LuaSettings:saveSetting(k, v) self.data[k] = v end
 
 local Event = {}
 function Event:new(name, ...) return { name = name, args = { ... } } end
+
+-- DocSettings do KOReader, só a parte de metadados e capa personalizados.
+-- O .sdr fica ao lado do livro, como na opção padrão do KOReader.
+local function serialize(v, indent)
+    indent = indent or ""
+    if type(v) == "table" then
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        local out = { "{" }
+        for _, k in ipairs(keys) do
+            local key = type(k) == "string" and string.format("[%q]", k) or ("[" .. tostring(k) .. "]")
+            out[#out + 1] = indent .. "    " .. key .. " = " .. serialize(v[k], indent .. "    ") .. ","
+        end
+        out[#out + 1] = indent .. "}"
+        return table.concat(out, "\n")
+    elseif type(v) == "string" then
+        return string.format("%q", v)
+    end
+    return tostring(v)
+end
+local function sdrDir(doc_path) return (doc_path:gsub("%.[^./]*$", "")) .. ".sdr" end
+local function isFile(p) local f = io.open(p, "rb"); if f then f:close() return true end return false end
+local DocSettings = {}
+DocSettings.__index = DocSettings
+function DocSettings.openSettingsFile(file)
+    local data = {}
+    if file then
+        local ok, stored = pcall(dofile, file)
+        if ok and type(stored) == "table" then data = stored end
+    end
+    return setmetatable({ data = data, sidecar_file = file }, DocSettings)
+end
+DocSettings.readSetting = LuaSettings.readSetting
+DocSettings.saveSetting = LuaSettings.saveSetting
+function DocSettings:findCustomMetadataFile(doc_path)
+    local f = sdrDir(doc_path) .. "/custom_metadata.lua"
+    return isFile(f) and f or nil
+end
+function DocSettings:flushCustomMetadata(doc_path)
+    os.execute("mkdir -p '" .. sdrDir(doc_path) .. "'")
+    local fh = io.open(sdrDir(doc_path) .. "/custom_metadata.lua", "wb")
+    if not fh then return false end
+    fh:write("return " .. serialize(self.data) .. "\n")
+    fh:close()
+    return true
+end
+function DocSettings:findCustomCoverFile(doc_path)
+    for _, ext in ipairs({ "jpg", "png", "webp", "gif" }) do
+        local f = sdrDir(doc_path) .. "/cover." .. ext
+        if isFile(f) then return f end
+    end
+end
+function DocSettings:flushCustomCover(doc_path, image_file)
+    os.execute("mkdir -p '" .. sdrDir(doc_path) .. "'")
+    local ext = image_file:match("%.([^./]+)$"):lower()
+    return os.execute("cp '" .. image_file .. "' '" .. sdrDir(doc_path) .. "/cover." .. ext .. "'") == 0 or nil
+end
+K.sdrDir = sdrDir
 
 local preload = {
     ["ui/widget/confirmbox"] = widget("ConfirmBox"),
@@ -72,6 +132,7 @@ local preload = {
         getDataDir = function() return os.getenv("TMPDIR_TEST") or "/tmp" end,
     },
     ["luasettings"] = LuaSettings,
+    ["docsettings"] = DocSettings,
     ["libs/libkoreader-lfs"] = {
         attributes = function(path, what)
             local f = io.open(path, "rb")

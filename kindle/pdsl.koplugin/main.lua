@@ -57,6 +57,8 @@ function PDSL:loadSettings()
     self.s.pubs = self.s.pubs or {}         -- publicationId -> publicação (cache)
     self.s.pending = self.s.pending or {}   -- publicationId -> progresso ainda não enviado
     self.s.positions = self.s.positions or {} -- publicationId -> {readAt, fileId} da última posição conhecida
+    self.s.auto_files = self.s.auto_files or {} -- fileId -> true: já baixado uma vez (não baixa de novo sozinho)
+    self.s.auto_download = self.s.auto_download or { mode = "all" }
 end
 
 function PDSL:save()
@@ -96,9 +98,12 @@ function PDSL:init()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     self.news:start()
+    UIManager:scheduleIn(3, function() self:backfillLocalMetadata() end)
+    if not self.ui.document and NetworkMgr:isOnline() then self:scheduleAutoDownload(10) end
 end
 
 function PDSL:onCloseWidget()
+    self.auto_run = nil
     UIManager:unschedule(self.push_task)
     if self.annotations then UIManager:unschedule(self.annotations.scan_task) end
     if self.news then self.news:stop() end
@@ -200,6 +205,61 @@ function PDSL:menuTable()
             text = _("Conectar a um servidor PDSL"),
             keep_menu_open = true,
             callback = function(touchmenu) self:showLogin(touchmenu) end,
+        })
+    end
+    if self:isLoggedIn() then
+        local function modeItem(mode, text)
+            return {
+                text = text,
+                radio = true,
+                checked_func = function() return self:autoMode() == mode end,
+                callback = function() self:setAutoMode(mode) end,
+            }
+        end
+        table.insert(items, {
+            text_func = function()
+                local m = self:autoMode()
+                local which = m == "all" and _("toda a biblioteca") or m == "new" and _("só novos") or _("desligado")
+                return T(_("Baixar ao conectar no Wi-Fi: %1"), which)
+            end,
+            help_text = _("Ao conectar no Wi-Fi, baixa um por vez os livros do servidor que ainda não estão no aparelho, enquanto você não está lendo. Um livro que você apagar não é baixado de novo. Para quando restariam menos de 300 MB livres."),
+            sub_item_table = {
+                modeItem("all", _("Toda a biblioteca")),
+                modeItem("new", _("Só livros novos e partes novas")),
+                modeItem("off", _("Desligado")),
+                {
+                    text = _("Baixar agora"),
+                    separator = true,
+                    enabled_func = function() return not self.auto_run end,
+                    callback = function()
+                        NetworkMgr:runWhenOnline(function() self:startAutoDownload(true) end)
+                    end,
+                },
+                {
+                    text = _("Parar downloads em andamento"),
+                    enabled_func = function() return self.auto_run ~= nil end,
+                    callback = function() self:stopAutoDownload(_("Downloads parados.")) end,
+                },
+            },
+        })
+        table.insert(items, {
+            text = _("Atualizar dados e capas na biblioteca"),
+            help_text = _("Grava título, autores, série e capa do servidor nos livros baixados, para a biblioteca do KOReader e plugins como o SimpleUI mostrarem esses dados. Campos editados à mão ficam como estão."),
+            enabled_func = function() return next(self.s.books) ~= nil end,
+            callback = function()
+                NetworkMgr:runWhenOnline(function()
+                    local info = InfoMessage:new{ text = _("Atualizando…") }
+                    UIManager:show(info)
+                    UIManager:forceRePaint()
+                    local done, failed = self:refreshLibraryMetadata()
+                    UIManager:close(info)
+                    if done then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("%1 livro(s) atualizado(s), %2 com erro."), done, failed), timeout = 3,
+                        })
+                    end
+                end)
+            end,
         })
     end
     table.insert(items, {
@@ -453,6 +513,13 @@ function PDSL:downloadFile(pub, file)
     name = name .. "." .. Core.extension(file.mediaType)
     local safe = util.getSafeFilename(name, dir)
     local path = dir .. "/" .. safe
+    -- Outra publicação com o mesmo título já ocupa o nome: "Título (2).epub".
+    local base, ext = safe:match("^(.*)(%.[^.]+)$")
+    local n = 1
+    while fileExists(path) and not (self.s.books[path] and self.s.books[path].fileId == file.id) do
+        n = n + 1
+        path = string.format("%s/%s (%d)%s", dir, base or safe, n, ext or "")
+    end
     local ok, res, status = self:api():download(file.href, path)
     if not ok then
         if status == 401 then self:sessionExpired() end
@@ -467,8 +534,291 @@ function PDSL:downloadFile(pub, file)
         title = pub.title,
     }
     self.s.pubs[pub.id] = pub
+    self.s.auto_files[file.id] = true
     self:save()
+    self:writeLocalMetadata(path, pub, file, true)
     return true, path
+end
+
+-- ------------------------------------------------------------------ Download automático
+
+--[[
+Ao conectar no Wi-Fi, baixa os livros do servidor que ainda não estão no
+aparelho: toda a biblioteca ou só os adicionados depois de ligar a opção (mais
+as partes novas do que já foi baixado). Um arquivo por vez, só fora da leitura,
+porque o download do KOReader trava a tela enquanto dura. Um arquivo baixado
+uma vez não volta sozinho se a pessoa apagá-lo. Para quando o espaço livre
+ficaria abaixo de AUTO_RESERVE.
+]]
+local AUTO_RESERVE = 300 * 1024 * 1024
+local AUTO_MAX_PAGES = 200
+
+function PDSL:autoMode()
+    return self.s.auto_download.mode or "off"
+end
+
+function PDSL:setAutoMode(mode)
+    local a = self.s.auto_download
+    if mode == "new" and a.mode ~= "new" then a.since = Core.formatTime(os.time()) end
+    a.mode = mode
+    self:save()
+    if mode ~= "off" then self:scheduleAutoDownload(1) end
+end
+
+function PDSL:scheduleAutoDownload(delay)
+    if self.auto_scheduled then return end
+    self.auto_scheduled = true
+    UIManager:scheduleIn(delay or 5, function()
+        self.auto_scheduled = false
+        self:startAutoDownload(false)
+    end)
+end
+
+function PDSL:freeSpace(dir)
+    if not util.diskUsage then return nil end
+    local ok, usage = pcall(util.diskUsage, dir)
+    return ok and type(usage) == "table" and usage.available or nil
+end
+
+--- Monta a fila e começa. `interactive`: pedido pelo menu (avisa até quando não
+--- há nada a baixar, e roda mesmo com a opção desligada).
+function PDSL:startAutoDownload(interactive)
+    if self.auto_run or not self:isLoggedIn() then return end
+    if not interactive and self:autoMode() == "off" then return end
+    if self.ui.document or not NetworkMgr:isOnline() then return end
+    local ok, pubs, status = self:api():all("/catalog/recent", "publications", AUTO_MAX_PAGES)
+    if not ok then
+        if status == 401 then return self:sessionExpired() end
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("Não foi possível listar o catálogo.") .. "\n\n" .. Api.errorText(pubs, status) })
+        end
+        return
+    end
+    local mode = self:autoMode()
+    if mode == "off" then mode = "all" end
+    local queue = Core.autoQueue(pubs, {
+        mode = mode, since = self.s.auto_download.since,
+        handled = function(file_id) return self.s.auto_files[file_id] or self:localPath(file_id) ~= nil end,
+    })
+    if #queue == 0 then
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("Todos os livros já estão no aparelho."), timeout = 3 })
+        end
+        return
+    end
+    self.auto_run = { queue = queue, next_pub = 1, files = {}, done = 0, failed = 0, total = #queue }
+    UIManager:scheduleIn(1, function() self:autoDownloadStep() end)
+end
+
+function PDSL:stopAutoDownload(reason)
+    local run = self.auto_run
+    if not run then return end
+    self.auto_run = nil
+    if run.done > 0 or reason then
+        local text = run.done > 0 and T(_("PDSL: %1 arquivo(s) baixado(s)."), run.done) or ""
+        if reason then text = (text ~= "" and (text .. " ") or "PDSL: ") .. reason end
+        UIManager:show(Notification:new{ text = text })
+    end
+    if run.done > 0 then
+        local fc = self.ui.file_chooser
+        if fc and fc.refreshPath then pcall(fc.refreshPath, fc) end
+    end
+end
+
+--- Baixa um arquivo e agenda o próximo.
+function PDSL:autoDownloadStep()
+    local run = self.auto_run
+    if not run then return end
+    if self.ui.document then return self:stopAutoDownload() end
+    if not NetworkMgr:isOnline() then return self:stopAutoDownload() end
+
+    -- Próximo arquivo; quando acabam os da publicação, busca a próxima.
+    while #run.files == 0 do
+        local pub_id = run.queue[run.next_pub]
+        if not pub_id then return self:stopAutoDownload() end
+        run.next_pub = run.next_pub + 1
+        local ok, pub, status = self:api():publication(pub_id)
+        if ok and type(pub) == "table" then
+            self.s.pubs[pub.id] = pub
+            local handled = function(file_id) return self.s.auto_files[file_id] or self:localPath(file_id) ~= nil end
+            for __, f in ipairs(Core.autoFiles(pub, handled)) do
+                if not self.s.auto_files[f.id] then
+                    if self:localPath(f.id) then
+                        self.s.auto_files[f.id] = true
+                    else
+                        table.insert(run.files, { pub = pub, file = f })
+                    end
+                end
+            end
+        elseif status == 401 then
+            self:stopAutoDownload()
+            return self:sessionExpired()
+        else
+            run.failed = run.failed + 1
+        end
+    end
+
+    local item = table.remove(run.files, 1)
+    local dir = self:downloadDir()
+    if lfs.attributes(dir, "mode") ~= "directory" then util.makePath(dir) end
+    if not Core.fitsOnDisk(self:freeSpace(dir), item.file.size, AUTO_RESERVE) then
+        return self:stopAutoDownload(_("Pouco espaço livre; os outros livros ficam para depois."))
+    end
+    local label = item.pub.title or item.pub.id
+    if item.file.part then label = label .. " · " .. Core.fileLabel(item.file) end
+    UIManager:show(Notification:new{
+        text = T(_("PDSL: baixando %1 (%2 de %3)"), label, run.next_pub - 1, run.total),
+    })
+    UIManager:forceRePaint()
+    local ok, res, status = self:downloadFile(item.pub, item.file)
+    if ok then
+        run.done = run.done + 1
+    else
+        run.failed = run.failed + 1
+        logger.warn("PDSL: download automático", item.file.id, status, res)
+        if status == 401 then
+            self:stopAutoDownload()
+            return self:sessionExpired()
+        end
+    end
+    UIManager:scheduleIn(1, function() self:autoDownloadStep() end)
+end
+
+-- ------------------------------------------------------------------ Metadados na biblioteca do KOReader
+
+--[[
+Grava título, autores, série, idioma, assuntos e descrição no
+custom_metadata.lua do livro, o mesmo arquivo que *Informações do livro* usa
+quando a pessoa edita um campo, e a capa do servidor como capa personalizada.
+O cache de livros do KOReader (CoverBrowser) aplica esses dados ao extrair as
+informações do livro, e é desse cache que a biblioteca em mosaico ou lista e
+plugins como o SimpleUI (abas Biblioteca, Autores, Séries e Etiquetas) leem.
+Campos que a pessoa mudou no KOReader não são sobrescritos.
+]]
+
+local function docSettings()
+    local ok, DocSettings = pcall(require, "docsettings")
+    return ok and DocSettings or nil
+end
+
+--- Faz o KOReader ler de novo as informações do livro.
+function PDSL:refreshBookInfo(path)
+    -- O CoverBrowser carrega o módulo como "bookinfomanager"; sem ele não há cache.
+    local bim = package.loaded["bookinfomanager"]
+    if type(bim) == "table" and bim.deleteBookInfo then
+        local ok, err = pcall(bim.deleteBookInfo, bim, path)
+        if not ok then logger.warn("PDSL: cache de livros", err) end
+    end
+    UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", path))
+    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
+end
+
+--- Baixa a capa da publicação como capa personalizada do livro. Não troca uma
+--- capa que a pessoa escolheu. Devolve true se a capa mudou.
+function PDSL:downloadCover(path, pub)
+    local DocSettings = docSettings()
+    local book = self.s.books[path]
+    local href = type(pub.cover) == "table" and pub.cover.href
+    if not DocSettings or not book or not href then return false end
+    local current = DocSettings:findCustomCoverFile(path)
+    if current and not book.coverSet then return false end
+    if current and book.coverSet == pub.updatedAt then return false end
+
+    local cache = DataStorage:getDataDir() .. "/cache"
+    util.makePath(cache)
+    local tmp = cache .. "/pdsl-cover"
+    local ok, res, status = self:api():download(href, tmp)
+    if not ok then
+        if status ~= 404 then logger.warn("PDSL: capa", status, res) end
+        return false
+    end
+    local fh = io.open(tmp, "rb")
+    local head = fh and fh:read(16)
+    if fh then fh:close() end
+    local ext = Core.imageExtension(head)
+    if not ext then
+        os.remove(tmp)
+        return false
+    end
+    local image = tmp .. "." .. ext
+    os.rename(tmp, image)
+    if current then os.remove(current) end
+    local done = DocSettings:flushCustomCover(path, image)
+    os.remove(image)
+    if done then
+        book.coverSet = pub.updatedAt or true
+        self:save()
+    end
+    return done and true or false
+end
+
+--- Grava os metadados do servidor no livro baixado em `path`.
+function PDSL:writeLocalMetadata(path, pub, file, with_cover)
+    local DocSettings = docSettings()
+    if not DocSettings or not path or type(pub) ~= "table" then return false end
+    local book = self.s.books[path]
+    if not file and book then file = Core.findFile(pub, book.fileId) end
+    local fresh = Core.localProps(pub, file)
+
+    local existing = DocSettings:findCustomMetadataFile(path)
+    local cs = DocSettings.openSettingsFile(existing)
+    local props, changed = Core.mergeLocalProps(cs:readSetting("custom_props"),
+        existing and book and book.localProps or nil, fresh)
+    if changed and next(props) ~= nil then
+        if cs:readSetting("doc_props") == nil then cs:saveSetting("doc_props", {}) end
+        cs:saveSetting("custom_props", props)
+        if not cs:flushCustomMetadata(path) then
+            logger.warn("PDSL: não foi possível gravar os metadados de", path)
+            changed = false
+        end
+    end
+    if book then
+        book.localProps = fresh
+        self:save()
+    end
+    local cover_changed = with_cover and self:downloadCover(path, pub) or false
+    if changed or cover_changed then self:refreshBookInfo(path) end
+    return changed or cover_changed
+end
+
+--- Grava os metadados dos livros baixados antes desta versão do plugin, com o
+--- que está guardado (sem rede). Roda uma vez.
+function PDSL:backfillLocalMetadata()
+    if self.s.local_meta_done then return end
+    for path, b in pairs(self.s.books) do
+        local pub = self.s.pubs[b.publicationId]
+        if pub and not b.localProps and fileExists(path) then
+            self:writeLocalMetadata(path, pub, nil, false)
+        end
+    end
+    self.s.local_meta_done = true
+    self:save()
+end
+
+--- Busca as publicações no servidor e atualiza metadados e capas de todos os
+--- livros baixados.
+function PDSL:refreshLibraryMetadata()
+    local done, failed, seen = 0, 0, {}
+    for path, b in pairs(self.s.books) do
+        if fileExists(path) then
+            local pub = seen[b.publicationId]
+            if pub == nil then
+                local ok, res, status = self:api():publication(b.publicationId)
+                if status == 401 then return self:sessionExpired() end
+                pub = ok and type(res) == "table" and res or false
+                seen[b.publicationId] = pub
+                if pub then self.s.pubs[pub.id] = pub end
+            end
+            if pub then
+                self:writeLocalMetadata(path, pub, nil, true)
+                done = done + 1
+            else
+                failed = failed + 1
+            end
+        end
+    end
+    self:save()
+    return done, failed
 end
 
 function PDSL:openBook(path)
@@ -686,6 +1036,7 @@ function PDSL:onNetworkConnected()
             pcall(self.annotations.sync, self.annotations, true)
         end
         self.news:poll(false)
+        self:scheduleAutoDownload(5)
     end)
 end
 
@@ -886,7 +1237,13 @@ function PDSL:pullPosition(interactive)
     local pub_id = self.book.publicationId
     -- Atualiza o cache da publicação (partes novas, sha256 novo).
     local pok, pub = self:api():publication(pub_id)
-    if pok and type(pub) == "table" then self:rememberPublication(pub) end
+    if pok and type(pub) == "table" then
+        local before = self.s.pubs[pub_id]
+        self:rememberPublication(pub)
+        if not before or before.updatedAt ~= pub.updatedAt then
+            self:writeLocalMetadata(self.book.path, pub, nil, false)
+        end
+    end
 
     local ok, res, status = self:api():getProgress(pub_id)
     if not ok then
