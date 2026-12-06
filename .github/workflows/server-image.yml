@@ -1,4 +1,7 @@
-# Publica a imagem Docker do servidor no GitHub Container Registry a cada release.
+# Publica a imagem Docker do servidor no GitHub Container Registry a cada release
+# e anexa o docker-compose.yml à release, para instalar sem clonar o repositório:
+#   curl -LO https://github.com/leticia-antonini/PDSL/releases/latest/download/docker-compose.yml
+#
 #   ghcr.io/leticia-antonini/pdsl-server:<versão>  (ex.: release v0.2.0 -> 0.2.0 e 0.2)
 #   ghcr.io/leticia-antonini/pdsl-server:latest     (só releases que não são pré-release)
 name: Imagem do servidor
@@ -6,23 +9,32 @@ name: Imagem do servidor
 on:
   release:
     types: [published]
+  # Permite rodar à mão para uma tag já existente (Actions → Imagem do servidor → Run workflow).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (ex.: v0.2.0)"
+        required: true
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
-  group: server-image-${{ github.event.release.tag_name }}
+  group: server-image-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/pdsl-server
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: docker/setup-qemu-action@v4
 
@@ -39,11 +51,11 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           flavor: |
-            latest=${{ !github.event.release.prerelease }}
+            latest=${{ github.event.release.prerelease != true }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=tag
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+            type=raw,value=${{ env.TAG }}
           labels: |
             org.opencontainers.image.title=PDSL server
             org.opencontainers.image.description=Servidor de referência do PDSL (Protocolo de Distribuição e Sincronização de Leitura)
@@ -57,3 +69,16 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  compose:
+    # O compose vem do commit do workflow (o da release, ou o da main quando rodado à mão),
+    # para uma release antiga também receber o arquivo independente do repositório.
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Anexar o docker-compose.yml à release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" server/docker-compose.yml --clobber --repo "$GITHUB_REPOSITORY"

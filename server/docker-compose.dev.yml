@@ -1,0 +1,7 @@
+# Compila a imagem a partir do código deste repositório em vez de baixar a publicada.
+#   cd server
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  pdsl:
+    build: .
+    image: pdsl-server:dev

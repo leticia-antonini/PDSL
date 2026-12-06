@@ -1,14 +1,15 @@
-# Servidor PDSL self-hosted.
+# Servidor PDSL self-hosted. Este arquivo funciona sozinho, sem clonar o repositório:
+#   mkdir pdsl && cd pdsl
+#   curl -LO https://github.com/leticia-antonini/PDSL/releases/latest/download/docker-compose.yml
 #   docker compose up -d
 # Depois abra http://localhost:8080/admin para criar a conta de administrador.
 #
-# Usa a imagem publicada a cada release. Para fixar uma versão, defina PDSL_VERSION (ex.: 0.2.0).
 # Atualizar: docker compose pull && docker compose up -d
-# Compilar a partir do código local em vez de baixar: docker compose up -d --build
+# Fixar uma versão: defina PDSL_VERSION (ex.: 0.2.0) no ambiente ou num arquivo .env ao lado deste.
+# Para compilar a partir do código, veja docker-compose.dev.yml no repositório.
 services:
   pdsl:
     image: ghcr.io/leticia-antonini/pdsl-server:${PDSL_VERSION:-latest}
-    build: .
     container_name: pdsl
     restart: unless-stopped
     ports:
