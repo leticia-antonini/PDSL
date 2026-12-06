@@ -282,19 +282,32 @@ class PdslApi(
         /**
          * O `api` da descoberta pode ser relativo ou apontar para `localhost` quando o servidor
          * roda em Docker sem saber o próprio endereço. Nesses casos usamos o endereço digitado.
+         * Um `api` sem esquema mas com nome de servidor (ex.: "livros.casa.net/api/v0", vindo
+         * de um PDSL_PUBLIC_URL sem https://) herda o esquema do endereço digitado, em vez de
+         * virar um caminho relativo.
          */
         fun resolveApiUrl(serverUrl: String, api: String): String {
             val server = URI(serverUrl)
-            if (!api.startsWith("http://") && !api.startsWith("https://")) {
-                return server.resolve(if (api.startsWith("/")) api else "/$api").toString().trimEnd('/')
+            val trimmed = api.trim()
+            if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+                if (looksLikeHost(trimmed)) return resolveApiUrl(serverUrl, "${server.scheme}://${trimmed.removePrefix("//")}")
+                return server.resolve(if (trimmed.startsWith("/")) trimmed else "/$trimmed").toString().trimEnd('/')
             }
-            val apiUri = URI(api)
+            val apiUri = URI(trimmed)
             val local = apiUri.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1")
             return if (local && apiUri.host != server.host) {
                 URI(server.scheme, null, server.host, server.port, apiUri.path, null, null).toString().trimEnd('/')
             } else {
-                api.trimEnd('/')
+                trimmed.trimEnd('/')
             }
+        }
+
+        /** "//host/…" ou "host.com/…" e "host:8080/…": o primeiro trecho é um servidor, não uma pasta. */
+        private fun looksLikeHost(value: String): Boolean {
+            if (value.startsWith("//")) return true
+            if (value.startsWith("/")) return false
+            val first = value.substringBefore('/')
+            return '.' in first || ':' in first || first == "localhost"
         }
 
         fun resolveHref(api: String, href: String): String {

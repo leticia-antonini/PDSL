@@ -15,7 +15,8 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # Endereço que os apps usam para chegar ao servidor. Deixe vazio para detectar pelo pedido.
+      # Endereço que os apps usam para chegar ao servidor, com https:// (ex.: https://livros.minhacasa.net).
+      # Deixe vazio para detectar pelo pedido.
       PDSL_PUBLIC_URL: ${PDSL_PUBLIC_URL:-}
       PDSL_SERVER_NAME: ${PDSL_SERVER_NAME:-Biblioteca PDSL}
       # Use "true" quando houver um proxy reverso (Caddy, Nginx, Traefik) na frente fazendo HTTPS.

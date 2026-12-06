@@ -36,7 +36,7 @@ Variáveis de ambiente (todas opcionais):
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `PDSL_PUBLIC_URL` | detectado pelo pedido | Endereço público, ex.: `https://livros.minhacasa.net`. Usado no campo `api` da descoberta. |
+| `PDSL_PUBLIC_URL` | detectado pelo pedido | Endereço público, ex.: `https://livros.minhacasa.net`. Usado no campo `api` da descoberta. Sem `http://` ou `https://`, o servidor assume `https://`; valor sem nome de servidor impede a subida. |
 | `PDSL_TRUST_PROXY` | `false` | `true` quando há um proxy reverso com HTTPS na frente (lê `X-Forwarded-*`). |
 | `PDSL_SERVER_NAME` | `Biblioteca PDSL` | Nome inicial da instância (pode mudar no admin). |
 | `PDSL_ADMIN_USERNAME` / `PDSL_ADMIN_PASSWORD` | — | Cria o administrador no primeiro início, sem a tela de configuração. |
