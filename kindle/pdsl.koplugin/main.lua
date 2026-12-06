@@ -96,6 +96,7 @@ function PDSL:init()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     self.news:start()
+    UIManager:scheduleIn(3, function() self:backfillLocalMetadata() end)
 end
 
 function PDSL:onCloseWidget()
@@ -200,6 +201,27 @@ function PDSL:menuTable()
             text = _("Conectar a um servidor PDSL"),
             keep_menu_open = true,
             callback = function(touchmenu) self:showLogin(touchmenu) end,
+        })
+    end
+    if self:isLoggedIn() then
+        table.insert(items, {
+            text = _("Atualizar dados e capas na biblioteca"),
+            help_text = _("Grava título, autores, série e capa do servidor nos livros baixados, para a biblioteca do KOReader e plugins como o SimpleUI mostrarem esses dados. Campos editados à mão ficam como estão."),
+            enabled_func = function() return next(self.s.books) ~= nil end,
+            callback = function()
+                NetworkMgr:runWhenOnline(function()
+                    local info = InfoMessage:new{ text = _("Atualizando…") }
+                    UIManager:show(info)
+                    UIManager:forceRePaint()
+                    local done, failed = self:refreshLibraryMetadata()
+                    UIManager:close(info)
+                    if done then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("%1 livro(s) atualizado(s), %2 com erro."), done, failed), timeout = 3,
+                        })
+                    end
+                end)
+            end,
         })
     end
     table.insert(items, {
@@ -468,7 +490,145 @@ function PDSL:downloadFile(pub, file)
     }
     self.s.pubs[pub.id] = pub
     self:save()
+    self:writeLocalMetadata(path, pub, file, true)
     return true, path
+end
+
+-- ------------------------------------------------------------------ Metadados na biblioteca do KOReader
+
+--[[
+Grava título, autores, série, idioma, assuntos e descrição no
+custom_metadata.lua do livro, o mesmo arquivo que *Informações do livro* usa
+quando a pessoa edita um campo, e a capa do servidor como capa personalizada.
+O cache de livros do KOReader (CoverBrowser) aplica esses dados ao extrair as
+informações do livro, e é desse cache que a biblioteca em mosaico ou lista e
+plugins como o SimpleUI (abas Biblioteca, Autores, Séries e Etiquetas) leem.
+Campos que a pessoa mudou no KOReader não são sobrescritos.
+]]
+
+local function docSettings()
+    local ok, DocSettings = pcall(require, "docsettings")
+    return ok and DocSettings or nil
+end
+
+--- Faz o KOReader ler de novo as informações do livro.
+function PDSL:refreshBookInfo(path)
+    -- O CoverBrowser carrega o módulo como "bookinfomanager"; sem ele não há cache.
+    local bim = package.loaded["bookinfomanager"]
+    if type(bim) == "table" and bim.deleteBookInfo then
+        local ok, err = pcall(bim.deleteBookInfo, bim, path)
+        if not ok then logger.warn("PDSL: cache de livros", err) end
+    end
+    UIManager:broadcastEvent(Event:new("InvalidateMetadataCache", path))
+    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
+end
+
+--- Baixa a capa da publicação como capa personalizada do livro. Não troca uma
+--- capa que a pessoa escolheu. Devolve true se a capa mudou.
+function PDSL:downloadCover(path, pub)
+    local DocSettings = docSettings()
+    local book = self.s.books[path]
+    local href = type(pub.cover) == "table" and pub.cover.href
+    if not DocSettings or not book or not href then return false end
+    local current = DocSettings:findCustomCoverFile(path)
+    if current and not book.coverSet then return false end
+    if current and book.coverSet == pub.updatedAt then return false end
+
+    local cache = DataStorage:getDataDir() .. "/cache"
+    util.makePath(cache)
+    local tmp = cache .. "/pdsl-cover"
+    local ok, res, status = self:api():download(href, tmp)
+    if not ok then
+        if status ~= 404 then logger.warn("PDSL: capa", status, res) end
+        return false
+    end
+    local fh = io.open(tmp, "rb")
+    local head = fh and fh:read(16)
+    if fh then fh:close() end
+    local ext = Core.imageExtension(head)
+    if not ext then
+        os.remove(tmp)
+        return false
+    end
+    local image = tmp .. "." .. ext
+    os.rename(tmp, image)
+    if current then os.remove(current) end
+    local done = DocSettings:flushCustomCover(path, image)
+    os.remove(image)
+    if done then
+        book.coverSet = pub.updatedAt or true
+        self:save()
+    end
+    return done and true or false
+end
+
+--- Grava os metadados do servidor no livro baixado em `path`.
+function PDSL:writeLocalMetadata(path, pub, file, with_cover)
+    local DocSettings = docSettings()
+    if not DocSettings or not path or type(pub) ~= "table" then return false end
+    local book = self.s.books[path]
+    if not file and book then file = Core.findFile(pub, book.fileId) end
+    local fresh = Core.localProps(pub, file)
+
+    local existing = DocSettings:findCustomMetadataFile(path)
+    local cs = DocSettings.openSettingsFile(existing)
+    local props, changed = Core.mergeLocalProps(cs:readSetting("custom_props"),
+        existing and book and book.localProps or nil, fresh)
+    if changed and next(props) ~= nil then
+        if cs:readSetting("doc_props") == nil then cs:saveSetting("doc_props", {}) end
+        cs:saveSetting("custom_props", props)
+        if not cs:flushCustomMetadata(path) then
+            logger.warn("PDSL: não foi possível gravar os metadados de", path)
+            changed = false
+        end
+    end
+    if book then
+        book.localProps = fresh
+        self:save()
+    end
+    local cover_changed = with_cover and self:downloadCover(path, pub) or false
+    if changed or cover_changed then self:refreshBookInfo(path) end
+    return changed or cover_changed
+end
+
+--- Grava os metadados dos livros baixados antes desta versão do plugin, com o
+--- que está guardado (sem rede). Roda uma vez.
+function PDSL:backfillLocalMetadata()
+    if self.s.local_meta_done then return end
+    for path, b in pairs(self.s.books) do
+        local pub = self.s.pubs[b.publicationId]
+        if pub and not b.localProps and fileExists(path) then
+            self:writeLocalMetadata(path, pub, nil, false)
+        end
+    end
+    self.s.local_meta_done = true
+    self:save()
+end
+
+--- Busca as publicações no servidor e atualiza metadados e capas de todos os
+--- livros baixados.
+function PDSL:refreshLibraryMetadata()
+    local done, failed, seen = 0, 0, {}
+    for path, b in pairs(self.s.books) do
+        if fileExists(path) then
+            local pub = seen[b.publicationId]
+            if pub == nil then
+                local ok, res, status = self:api():publication(b.publicationId)
+                if status == 401 then return self:sessionExpired() end
+                pub = ok and type(res) == "table" and res or false
+                seen[b.publicationId] = pub
+                if pub then self.s.pubs[pub.id] = pub end
+            end
+            if pub then
+                self:writeLocalMetadata(path, pub, nil, true)
+                done = done + 1
+            else
+                failed = failed + 1
+            end
+        end
+    end
+    self:save()
+    return done, failed
 end
 
 function PDSL:openBook(path)
@@ -886,7 +1046,13 @@ function PDSL:pullPosition(interactive)
     local pub_id = self.book.publicationId
     -- Atualiza o cache da publicação (partes novas, sha256 novo).
     local pok, pub = self:api():publication(pub_id)
-    if pok and type(pub) == "table" then self:rememberPublication(pub) end
+    if pok and type(pub) == "table" then
+        local before = self.s.pubs[pub_id]
+        self:rememberPublication(pub)
+        if not before or before.updatedAt ~= pub.updatedAt then
+            self:writeLocalMetadata(self.book.path, pub, nil, false)
+        end
+    end
 
     local ok, res, status = self:api():getProgress(pub_id)
     if not ok then

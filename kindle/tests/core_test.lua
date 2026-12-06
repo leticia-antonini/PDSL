@@ -302,4 +302,65 @@ t.test("avisos seguem a SPEC 8.7", function()
     t.eq(notes[2].text, "Novo livro: Outro livro")
 end)
 
+
+t.test("metadados locais no formato do KOReader", function()
+    local pub = {
+        title = "Berserk", subtitle = "Volume 1",
+        authors = { { name = "Kentaro Miura" }, { name = " Kouji Mori " } },
+        series = { id = "s", name = "Berserk", position = 1 },
+        language = "pt-BR", subjects = { "Mangá", "", "Fantasia" }, description = "  ",
+    }
+    local p = Core.localProps(pub, { id = "f" })
+    t.eq(p.title, "Berserk - Volume 1")
+    t.eq(p.authors, "Kentaro Miura\nKouji Mori")
+    t.eq(p.series, "Berserk")
+    t.eq(p.series_index, 1)
+    t.eq(p.language, "pt-BR")
+    t.eq(p.keywords, "Mangá\nFantasia")
+    t.eq(p.description, nil)
+end)
+
+t.test("parte sem série vira volume da publicação", function()
+    local pub = { title = "One-Shot", authors = {} }
+    local p = Core.localProps(pub, { part = { index = 3, title = "Capítulo 3" } })
+    t.eq(p.title, "One-Shot - Capítulo 3")
+    t.eq(p.series, "One-Shot")
+    t.eq(p.series_index, 3)
+    t.eq(p.authors, nil)
+    t.eq(Core.localProps(pub, { part = { index = 2 } }).title, "One-Shot - #2")
+end)
+
+t.test("metadados editados à mão não são sobrescritos", function()
+    local fresh = { title = "Novo", authors = "A", series = "S", series_index = 2 }
+    -- primeira gravação, sem arquivo
+    local out, changed = Core.mergeLocalProps(nil, nil, fresh)
+    t.ok(changed)
+    t.eq(out.title, "Novo")
+    t.eq(out.series_index, 2)
+    -- a pessoa mudou o título e apagou a série; o servidor mudou autores
+    local written = { title = "Velho", authors = "A", series = "S", series_index = 1 }
+    local current = { title = "Meu título", authors = "A", series_index = 1 }
+    out, changed = Core.mergeLocalProps(current, written, { title = "Novo", authors = "B", series = "S", series_index = 2 })
+    t.ok(changed)
+    t.eq(out.title, "Meu título")
+    t.eq(out.authors, "B")
+    t.eq(out.series, nil)
+    t.eq(out.series_index, 2)
+    -- arquivo de outra origem: só preenche o que está vazio
+    out = Core.mergeLocalProps({ title = "Do Calibre" }, nil, fresh)
+    t.eq(out.title, "Do Calibre")
+    t.eq(out.authors, "A")
+    -- nada novo
+    local _, again = Core.mergeLocalProps(fresh, fresh, fresh)
+    t.ok(not again)
+end)
+
+t.test("extensão da capa pelos primeiros bytes", function()
+    t.eq(Core.imageExtension("\255\216\255\224xxxx"), "jpg")
+    t.eq(Core.imageExtension("\137PNG\r\n\26\n...."), "png")
+    t.eq(Core.imageExtension("RIFF\0\0\0\0WEBPVP8 "), "webp")
+    t.eq(Core.imageExtension("<html>"), nil)
+    t.eq(Core.imageExtension(nil), nil)
+end)
+
 t.done()

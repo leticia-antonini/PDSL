@@ -47,6 +47,16 @@ Depois disso é só ler normalmente:
 
 Se o livro for movido de pasta pelo KOReader, o vínculo com o servidor continua, porque ele também fica guardado no `.sdr` do livro.
 
+### Na biblioteca do KOReader e no SimpleUI
+
+Ao baixar, o plugin grava no livro o título, os autores, a série e o número do volume, o idioma, os assuntos (como etiquetas) e a descrição que estão no servidor, e usa a capa do servidor como capa do livro. Fica no `custom_metadata.lua` e no `cover.jpg` do `.sdr`, os mesmos arquivos de *Informações do livro → editar*. Assim o livro aparece com esses dados no mosaico e na lista do KOReader e em plugins que leem o cache de livros, como o [SimpleUI](https://github.com/doctorhetfield-cmd/simpleui.koplugin): os livros de `PDSL/` entram nas abas Biblioteca, Autores, Séries e Etiquetas dele, sem mudar nada no SimpleUI. Partes de um mangá sem série aparecem como volumes de uma série com o nome da publicação.
+
+- Um campo que você editou no KOReader não é sobrescrito, nem uma capa que você escolheu.
+- Quando a publicação muda no servidor, os dados são atualizados ao abrir o livro.
+- Livros baixados antes desta versão ganham os dados na primeira vez que o plugin carrega. As capas deles, e qualquer atualização geral, vêm em *Biblioteca PDSL → Atualizar dados e capas na biblioteca*.
+- Livros do servidor que ainda não foram baixados não aparecem na Biblioteca do SimpleUI, só no catálogo do plugin.
+- O KOReader só aplica os dados ao ler as informações do livro. Com o plugin *CoverBrowser* (Capas) desligado, a lista mostra o nome do arquivo.
+
 ## Como a posição é traduzida
 
 | Formato | O KOReader usa | O PDSL recebe |

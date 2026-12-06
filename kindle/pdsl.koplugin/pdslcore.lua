@@ -761,4 +761,95 @@ function Core.humanSize(bytes)
     return string.format("%d KB", math.max(1, math.floor(bytes / 1024 + 0.5)))
 end
 
+-- ------------------------------------------------------------------ Metadados locais
+
+--- Campos que o KOReader guarda por livro (BookInfo.props) e que o cache de
+--- livros (CoverBrowser) e plugins como o SimpleUI leem para título, autores,
+--- séries e etiquetas. Vão no custom_metadata.lua do .sdr do livro.
+Core.LOCAL_PROPS = { "title", "authors", "series", "series_index", "language", "keywords", "description" }
+
+local function nonEmpty(s)
+    if type(s) ~= "string" then return nil end
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return s ~= "" and s or nil
+end
+
+--- Metadados de um arquivo baixado no formato do KOReader. Vários autores e
+--- assuntos são separados por "\n", como o KOReader faz. Uma parte de mangá
+--- sem série vira um volume da "série" com o nome da publicação, para as partes
+--- aparecerem juntas e em ordem.
+function Core.localProps(pub, file)
+    local props = {}
+    local title = nonEmpty(pub.title)
+    local subtitle = nonEmpty(pub.subtitle)
+    if title and subtitle then title = title .. " - " .. subtitle end
+    local part = file and file.part
+    if part then
+        local label = nonEmpty(part.title) or (part.index and ("#" .. tostring(part.index)))
+        if label then title = (title and (title .. " - ") or "") .. label end
+    end
+    props.title = title
+
+    local names = {}
+    for _, a in ipairs(pub.authors or {}) do
+        local n = nonEmpty(a.name)
+        if n then names[#names + 1] = n end
+    end
+    props.authors = #names > 0 and table.concat(names, "\n") or nil
+
+    local series = pub.series
+    if type(series) == "table" and nonEmpty(series.name) then
+        props.series = nonEmpty(series.name)
+        props.series_index = tonumber(series.position)
+    elseif part and nonEmpty(pub.title) then
+        props.series = nonEmpty(pub.title)
+        props.series_index = tonumber(part.index)
+    end
+
+    props.language = nonEmpty(pub.language)
+    local subjects = {}
+    for _, s in ipairs(pub.subjects or {}) do
+        s = nonEmpty(s)
+        if s then subjects[#subjects + 1] = s end
+    end
+    props.keywords = #subjects > 0 and table.concat(subjects, "\n") or nil
+    props.description = nonEmpty(pub.description)
+    return props
+end
+
+--- Junta os metadados novos do servidor aos que já estão no livro. `current`
+--- são os do arquivo, `written` os que o plugin gravou da última vez. Um campo
+--- que a pessoa mudou no KOReader (diferente do que o plugin gravou) fica como
+--- está, inclusive um campo que ela apagou. Sem `written` (arquivo criado por
+--- outra pessoa ou programa), todo campo preenchido conta como mudado à mão.
+--- Devolve a tabela nova e se algo mudou.
+function Core.mergeLocalProps(current, written, fresh)
+    current = current or {}
+    local out, changed = {}, false
+    for k, v in pairs(current) do out[k] = v end
+    for _, k in ipairs(Core.LOCAL_PROPS) do
+        local edited
+        if written then
+            edited = current[k] ~= written[k]
+        else
+            edited = current[k] ~= nil
+        end
+        if not edited and out[k] ~= fresh[k] then
+            out[k] = fresh[k]
+            changed = true
+        end
+    end
+    return out, changed
+end
+
+--- Extensão de uma imagem pelos primeiros bytes (capa baixada do servidor).
+function Core.imageExtension(head)
+    if type(head) ~= "string" then return nil end
+    if head:sub(1, 3) == "\255\216\255" then return "jpg" end
+    if head:sub(1, 8) == "\137PNG\r\n\26\n" then return "png" end
+    if head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then return "webp" end
+    if head:sub(1, 4) == "GIF8" then return "gif" end
+    return nil
+end
+
 return Core

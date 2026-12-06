@@ -41,6 +41,82 @@ t.test("download do EPUB fica vinculado à publicação", function()
     t.ok(fm:hasLocalCopy(pub.id))
 end)
 
+t.test("download grava título e autores para a biblioteca do KOReader", function()
+    local DocSettings = require("docsettings")
+    local file = DocSettings:findCustomMetadataFile(st.path)
+    t.ok(file, "sem custom_metadata.lua")
+    local props = DocSettings.openSettingsFile(file):readSetting("custom_props")
+    t.eq(props.title, Core.localProps(st.pub, st.file).title)
+    t.ok(props.title:find("Livro de Teste", 1, true), props.title)
+    t.ok(fm.s.books[st.path].localProps ~= nil)
+    local refreshed = false
+    for __, ev in ipairs(K.events) do
+        if ev.name == "InvalidateMetadataCache" and ev.args[1] == st.path then refreshed = true end
+    end
+    t.ok(refreshed, "não avisou o cache de livros")
+end)
+
+t.test("volume de série baixado leva série e número", function()
+    local _, found = fm:api():searchWith{ q = "Saga" }
+    local pub
+    for __, p in ipairs(found.publications or {}) do
+        if p.series and p.series.position == 1 then pub = p end
+    end
+    t.ok(pub, "Saga Vol 1 não achado")
+    local _, full = fm:api():publication(pub.id)
+    local ok, path = fm:downloadFile(full, full.files[1])
+    t.ok(ok, tostring(path))
+    local DocSettings = require("docsettings")
+    local props = DocSettings.openSettingsFile(DocSettings:findCustomMetadataFile(path)):readSetting("custom_props")
+    t.eq(props.series, full.series.name)
+    t.eq(props.series_index, 1)
+    st.saga_path = path
+end)
+
+t.test("capa do servidor vira capa personalizada do livro", function()
+    local _, found = fm:api():searchWith{ q = "Manual de Teste" }
+    local _, full = fm:api():publication(found.publications[1].id)
+    t.ok(full.cover, "o servidor de referência gera capa para PDF")
+    local ok, path = fm:downloadFile(full, full.files[1])
+    t.ok(ok, tostring(path))
+    local DocSettings = require("docsettings")
+    local cover = DocSettings:findCustomCoverFile(path)
+    t.ok(cover and cover:match("%.jpg$"), tostring(cover))
+    t.eq(fm.s.books[path].coverSet, full.updatedAt)
+    -- A mesma versão da publicação não baixa a capa de novo.
+    t.ok(not fm:downloadCover(path, full))
+    -- Capa escolhida pela pessoa (sem coverSet) não é trocada.
+    fm.s.books[path].coverSet = nil
+    full.updatedAt = "2099-01-01T00:00:00Z"
+    t.ok(not fm:downloadCover(path, full))
+end)
+
+t.test("título mudado à mão fica; dados novos do servidor entram", function()
+    local DocSettings = require("docsettings")
+    local path = st.saga_path
+    local cs = DocSettings.openSettingsFile(DocSettings:findCustomMetadataFile(path))
+    cs.data.custom_props.title = "Meu título"
+    cs:flushCustomMetadata(path)
+    local b = fm.s.books[path]
+    local pub = {}
+    for k, v in pairs(fm.s.pubs[b.publicationId]) do pub[k] = v end
+    pub.authors = { { name = "Autora Nova" } }
+    fm:writeLocalMetadata(path, pub, nil, false)
+    local props = DocSettings.openSettingsFile(DocSettings:findCustomMetadataFile(path)):readSetting("custom_props")
+    t.eq(props.title, "Meu título")
+    t.eq(props.authors, "Autora Nova")
+end)
+
+t.test("livros antigos ganham metadados uma vez, sem rede", function()
+    local b = fm.s.books[st.path]
+    b.localProps = nil
+    os.remove(K.sdrDir(st.path) .. "/custom_metadata.lua")
+    fm.s.local_meta_done = nil
+    fm:backfillLocalMetadata()
+    t.ok(require("docsettings"):findCustomMetadataFile(st.path))
+    t.ok(fm.s.local_meta_done)
+end)
+
 local HL, BM = Core.uuid7(), Core.uuid7()
 t.test("outro aparelho grava posição, destaque e marcador", function()
     local readAt = Core.formatTime(now - 1)
