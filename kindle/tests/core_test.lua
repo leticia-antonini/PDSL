@@ -363,4 +363,45 @@ t.test("extensão da capa pelos primeiros bytes", function()
     t.eq(Core.imageExtension(nil), nil)
 end)
 
+t.test("download automático: formato, partes e o que já foi baixado", function()
+    local pub = { id = "p", files = {
+        { id = "pdf", mediaType = Core.PDF },
+        { id = "c2", mediaType = Core.CBZ, part = { index = 2 } },
+        { id = "c1", mediaType = Core.CBZ, part = { index = 1 } },
+    } }
+    local files = Core.autoFiles(pub)
+    t.eq(#files, 2)
+    t.eq(files[1].id, "c1")
+    t.eq(files[2].id, "c2")
+    -- Já tem o PDF: fica no PDF.
+    files = Core.autoFiles(pub, function(id) return id == "pdf" end)
+    t.eq(#files, 1)
+    t.eq(files[1].id, "pdf")
+    t.eq(Core.autoFiles({ files = { { id = "e", mediaType = Core.EPUB }, { id = "x", mediaType = Core.PDF } } })[1].id, "e")
+end)
+
+t.test("download automático: fila de toda a biblioteca ou só dos novos", function()
+    local pubs = {
+        { id = "novo", addedAt = "2026-12-06T10:00:00Z", files = { { id = "n1", mediaType = Core.EPUB } } },
+        { id = "velho", addedAt = "2026-11-01T10:00:00Z", files = { { id = "v1", mediaType = Core.EPUB } } },
+        { id = "baixado", addedAt = "2026-11-01T10:00:00Z", files = { { id = "b1", mediaType = Core.CBZ, part = { index = 1 } },
+                                                                    { id = "b2", mediaType = Core.CBZ, part = { index = 2 } } } },
+        { id = "completo", addedAt = "2026-11-01T10:00:00Z", files = { { id = "k1", mediaType = Core.PDF } } },
+        { id = "sem-lista", addedAt = "2026-11-01T10:00:00Z" },
+    }
+    local handled = function(id) return id == "b1" or id == "k1" end
+    local all = Core.autoQueue(pubs, { mode = "all", handled = handled })
+    t.eq(table.concat(all, ","), "novo,velho,baixado,sem-lista")
+    -- Só novos: o adicionado depois de ligar e a parte nova do que já foi baixado.
+    local new = Core.autoQueue(pubs, { mode = "new", since = "2026-12-01T00:00:00Z", handled = handled })
+    t.eq(table.concat(new, ","), "novo,baixado")
+end)
+
+t.test("espaço livre para o download", function()
+    local MB = 1024 * 1024
+    t.ok(Core.fitsOnDisk(1000 * MB, 100 * MB, 300 * MB))
+    t.ok(not Core.fitsOnDisk(350 * MB, 100 * MB, 300 * MB))
+    t.ok(Core.fitsOnDisk(nil, 100 * MB, 300 * MB))
+end)
+
 t.done()

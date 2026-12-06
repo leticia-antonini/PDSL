@@ -852,4 +852,73 @@ function Core.imageExtension(head)
     return nil
 end
 
+-- ------------------------------------------------------------------ Download automático
+
+-- Formato baixado quando a publicação tem vários: EPUB reflui no e-ink; entre os
+-- de página fixa, CBZ abre mais rápido que PDF no KOReader.
+Core.AUTO_FORMATS = { Core.EPUB, Core.CBZ, Core.PDF, Core.CBR }
+
+--- Arquivos que o download automático baixa de uma publicação: todos os de um
+--- só formato, em ordem de parte. O formato é o de um arquivo já baixado
+--- (`handled(fileId)`), para não trazer o mesmo livro em outro formato; senão,
+--- o primeiro de AUTO_FORMATS que a publicação tiver.
+function Core.autoFiles(pub, handled)
+    local by, order = {}, {}
+    for _, f in ipairs(pub.files or {}) do
+        if f.mediaType then
+            by[f.mediaType] = by[f.mediaType] or {}
+            table.insert(by[f.mediaType], f)
+            if handled and f.id and handled(f.id) and f.mediaType ~= order[1] then
+                table.insert(order, 1, f.mediaType)
+            end
+        end
+    end
+    for _, mt in ipairs(Core.AUTO_FORMATS) do order[#order + 1] = mt end
+    for _, mt in ipairs(order) do
+        local list = by[mt]
+        if list then
+            table.sort(list, function(a, b)
+                local ia = a.part and a.part.index or 0
+                local ib = b.part and b.part.index or 0
+                return ia < ib
+            end)
+            return list
+        end
+    end
+    return {}
+end
+
+--- Publicações de um feed que o download automático deve buscar: as que têm
+--- algum arquivo (de autoFiles) ainda não tratado. Uma publicação sem a lista
+--- de arquivos no feed entra para ser conferida.
+--- opts.mode: "all" ou "new"; opts.since: RFC 3339, só para "new" (publicações
+--- adicionadas no servidor a partir daí; partes novas das que já foram baixadas
+--- também entram); opts.handled(fileId) -> true quando o arquivo já foi baixado
+--- uma vez (mesmo que a pessoa o tenha apagado depois).
+function Core.autoQueue(pubs, opts)
+    local out = {}
+    for _, p in ipairs(pubs or {}) do
+        local pending, any_handled = p.files == nil, false
+        for _, f in ipairs(p.files and Core.autoFiles(p, opts.handled) or {}) do
+            if opts.handled and opts.handled(f.id) then
+                any_handled = true
+            else
+                pending = true
+            end
+        end
+        if pending and p.id and opts.mode == "new" and not any_handled then
+            pending = opts.since ~= nil and p.addedAt ~= nil and not Core.isNewer(opts.since, p.addedAt)
+        end
+        if pending and p.id then out[#out + 1] = p.id end
+    end
+    return out
+end
+
+--- Se cabe um arquivo de `size` bytes deixando `reserve` livres. Sem saber o
+--- espaço livre, deixa baixar.
+function Core.fitsOnDisk(available, size, reserve)
+    if not available then return true end
+    return available - (size or 0) >= (reserve or 0)
+end
+
 return Core

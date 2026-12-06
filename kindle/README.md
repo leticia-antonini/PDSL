@@ -34,6 +34,12 @@ No gerenciador de arquivos do KOReader, abra o menu da **lupa** → **Biblioteca
 - **Busca:** texto livre e, conforme o que o servidor oferece, autor, idioma, identificador (ex.: `isbn:9788573517897`), formato (EPUB, PDF, quadrinhos) e ordem (relevância, título, adicionados, publicação, série). Os resultados chegam em páginas; *Carregar mais…* busca a próxima.
 - **Séries:** a tela da série mostra os volumes em ordem, a situação e a descrição. Na publicação, *Ver a série* leva até ela.
 - Os livros vão para `PDSL/` dentro da pasta inicial do KOReader (no Kindle, `/mnt/us/documents/PDSL`). Dá para trocar em *Pasta de download*.
+- **Download automático:** ao conectar no Wi-Fi, o plugin baixa os livros do servidor que ainda não estão no aparelho, um por vez, com um aviso no rodapé. Por padrão traz **toda a biblioteca**; em *Baixar ao conectar no Wi-Fi* dá para escolher *Só livros novos e partes novas* (os adicionados depois de escolher a opção, mais partes novas do que já foi baixado) ou *Desligado*, e também *Baixar agora* e *Parar downloads em andamento*.
+  - Só baixa fora da leitura: o download do KOReader trava a tela enquanto dura. Se você abrir um livro, ele para e continua na próxima conexão ou ao voltar para a biblioteca.
+  - De cada publicação vem um formato só: o que você já tiver baixado; senão EPUB, depois CBZ, PDF e CBR. Em mangás por capítulo, todas as partes.
+  - Um livro que você apagar do aparelho não é baixado de novo sozinho (o catálogo e *Baixar* continuam funcionando).
+  - Para quando restariam menos de 300 MB livres.
+  - Publicações com o mesmo título ganham nomes diferentes (`Título (2).cbz`).
 
 Depois disso é só ler normalmente:
 

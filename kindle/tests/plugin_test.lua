@@ -250,6 +250,54 @@ t.test("fim do volume oferece o próximo da série", function()
     t.ok(K.last("ConfirmBox").text:match("volume 3"), K.last("ConfirmBox").text)
 end)
 
+t.test("ao conectar, baixa o que falta da biblioteca, um por vez", function()
+    t.eq(fm:autoMode(), "all")
+    fm:onNetworkConnected()
+    local _, pubs = fm:api():all("/catalog/recent", "publications")
+    fm:startAutoDownload(false)
+    t.ok(fm.auto_run, "não montou a fila")
+    local steps = 0
+    while fm.auto_run and steps < 50 do
+        fm:autoDownloadStep()
+        steps = steps + 1
+    end
+    t.ok(not fm.auto_run, "não terminou")
+    for __, p in ipairs(pubs) do
+        local files = Core.autoFiles(p, function(id) return fm:localPath(id) ~= nil end)
+        t.ok(#files > 0, p.title)
+        for __, f in ipairs(files) do
+            t.ok(fm:localPath(f.id), "faltou " .. tostring(p.title) .. " " .. Core.fileLabel(f))
+        end
+    end
+    -- Nada novo: a fila nem começa.
+    fm:startAutoDownload(false)
+    t.ok(not fm.auto_run)
+end)
+
+t.test("livro apagado pela pessoa não volta sozinho", function()
+    local victim
+    for path, b in pairs(fm.s.books) do
+        if b.title and b.title:find("Saga", 1, true) then victim = path end
+    end
+    t.ok(victim)
+    os.remove(victim)
+    fm:startAutoDownload(false)
+    t.ok(not fm.auto_run, "quis baixar de novo")
+end)
+
+t.test("durante a leitura não baixa; desligado não baixa", function()
+    fm.s.auto_files = {}
+    fm.ui.document = {}
+    fm:startAutoDownload(false)
+    t.ok(not fm.auto_run)
+    fm.ui.document = nil
+    fm:setAutoMode("off")
+    fm:startAutoDownload(false)
+    t.ok(not fm.auto_run)
+    fm:setAutoMode("all")
+    fm.auto_scheduled = false
+end)
+
 t.test("nada estourou nos avisos de log", function()
     t.eq(K.warns or 0, 0)
 end)
